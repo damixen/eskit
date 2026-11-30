@@ -1,0 +1,27 @@
+name: eskit-demo
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.3.5
+    container_name: eskit-demo-es
+
+    environment:
+      - cluster.name=eskit-demo
+      - node.name=eskit-demo-node
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+      - path.repo=/mnt/snapshots
+
+    ports:
+      - "127.0.0.1:9201:9200"
+
+    mem_limit: 2g
+
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+      - es-snapshots:/mnt/snapshots
+
+volumes:
+  es-data:
+  es-snapshots:
