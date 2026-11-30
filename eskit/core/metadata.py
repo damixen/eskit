@@ -272,6 +272,7 @@ def get_metadata(host_name, kind):
             snapshots = repo_data.get("snapshots", {})
 
             for s in snapshots:
+                s["index_count"]=len(s["indices"])
                 snap_list.append(s)
 
         out = snap_list
