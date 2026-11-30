@@ -120,8 +120,12 @@ def build_tool_definitions(
         common_arguments = command_data.get("common_arguments", {})
 
         for name, command in command_data.get("commands", {}).items():
-
-            if not name in active_contexts:
+            if command.get("metadata"):
+                context = command["metadata"].get("context", "")
+                if not context or not context in active_contexts:
+                    continue
+                
+            elif not name in active_contexts:
                 continue
 
             command = _expand_common_arguments(
