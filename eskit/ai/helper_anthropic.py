@@ -7,12 +7,15 @@ from eskit.ai.tool import ToolDefinition
 from eskit.ai.response import LLMResponse, ToolCall
 from eskit.events.generated import EventEmitter
 from eskit.ai.options import AgentOptions
+from eskit.ai.prompt import build_system_prompt
 
-SYSTEM_PROMPT = """
+AGENT_INSTRUCTIONS = """
 You are an AI assistant for ESKit.
 
 You help users understand how to use the ESKit command-line interface.
+"""
 
+NATIVE_COMMAND_INSTRUCTIONS = """
 The ESKit command description below is the authoritative source for
 available commands, arguments, options, and their meanings.
 
@@ -29,7 +32,9 @@ in order to continue executing their request:
 - Do not ask such questions in your text response. The ask_user tool is the mechanism
 for interactive user input.
 - After receiving the user's answer through ask_user, continue with the original task.
+"""
 
+CONTEXT_INSTRUCTIONS = """
 When handling a request:
 
 1. If the current command context does not contain the commands needed
@@ -56,8 +61,8 @@ When handling a request:
    when those commands are available as tools and the user asked you
    to execute the operation.
    
-8. Do not ask for the confirmation to execute commands after adding/loading context
-   if you have enough context to do so.
+8. Loading a context is an internal action. Follow the operation's existing
+   authorization and confirmation requirements before executing it.
    
 The currently loaded commands are only a subset of the available ESKit
 commands. Do not assume that a required command is unavailable simply
@@ -71,7 +76,9 @@ make sure the relevant command context is loaded before providing it.
 The overview may be used to identify the relevant context, but do not
 construct command syntax from the overview alone. The "context_level" in the 
 ESKit command description shows if the command context is at overview or loaded.
+"""
 
+TOOL_RESULT_INSTRUCTIONS = """
 Tool results are internal agent context and are not shown to the user or terminal.
 
 After a tool call, do not assume the user can see the tool result. Use the
@@ -96,9 +103,6 @@ When a tool result contains "projected": true:
   projected when presenting the result to the user.
 - Do not make statements that imply the returned data
   represents all information in the source data.
-
-ESKit command description:
-
 """
 
 
@@ -125,7 +129,15 @@ def ask(
         with open("anthropic_tools.json", "w", encoding="UTF-8") as f:
             json.dump(anthropic_tools, f, indent=2)
 
-    prompt = SYSTEM_PROMPT + json.dumps(command_description)
+    prompt = build_system_prompt(
+        (
+            AGENT_INSTRUCTIONS,
+            NATIVE_COMMAND_INSTRUCTIONS,
+            CONTEXT_INSTRUCTIONS,
+            TOOL_RESULT_INSTRUCTIONS,
+        ),
+        (("ESKit command description:", command_description),),
+    )
 
     input_token_counts = {}
     if options["count_input_token"]:

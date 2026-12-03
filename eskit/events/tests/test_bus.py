@@ -1,5 +1,7 @@
 # tests/events/test_bus.py
 
+from dataclasses import replace
+
 from eskit.events import Event, EventBus
 
 
@@ -10,14 +12,13 @@ def test_event_bus_notifies_listener() -> None:
     bus.subscribe(received.append)
 
     event = Event.create(
-        event_id=1,
-        event_type="test_event",
+        type_id=1,
         data={"value": 42},
     )
 
     bus.emit(event)
 
-    assert received == [event]
+    assert received == [replace(event, flow_id=bus.flow_id, sequence_id=1)]
 
 
 def test_event_bus_notifies_multiple_listeners() -> None:
@@ -29,14 +30,14 @@ def test_event_bus_notifies_multiple_listeners() -> None:
     bus.subscribe(second.append)
 
     event = Event.create(
-        event_id=1,
-        event_type="test_event",
+        type_id=1,
     )
 
     bus.emit(event)
 
-    assert first == [event]
-    assert second == [event]
+    expected = replace(event, flow_id=bus.flow_id, sequence_id=1)
+    assert first == [expected]
+    assert second == [expected]
 
 
 def test_event_bus_with_no_listeners_does_nothing() -> None:
@@ -44,7 +45,6 @@ def test_event_bus_with_no_listeners_does_nothing() -> None:
 
     bus.emit(
         Event.create(
-            event_id=1,
-            event_type="test_event",
+            type_id=1,
         )
     )

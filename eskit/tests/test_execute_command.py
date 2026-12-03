@@ -44,6 +44,7 @@ def test_execute_command_invalid_argument(output_mode):
             tools,
             events,
             context_builder,
+            options={"tool_call_projections": {}},
         )
 
     assert response == "Invalid argument"
@@ -116,6 +117,7 @@ def test_execute_command_success():
             tools,
             events,
             context_builder,
+            options={"tool_call_projections": {}},
         )
 
     fake_parser.parse_args.assert_called_once_with(

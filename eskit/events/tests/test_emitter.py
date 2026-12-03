@@ -1,6 +1,6 @@
 from eskit.events.bus import EventBus
 from eskit.events.generated import (
-    AIEventEmitter,
+    EventEmitter,
     AI_TOOL_CALL,
     AI_TOOL_RESULT,
 )
@@ -12,7 +12,7 @@ def test_emitter_uses_bus_sequence_ids():
     bus = EventBus()
     bus.subscribe(events.append)
 
-    emitter = AIEventEmitter(bus)
+    emitter = EventEmitter(bus)
 
     emitter.tool_call(
         tool="index_status",

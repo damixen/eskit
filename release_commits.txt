@@ -1,0 +1,7 @@
+8a60138 Added demo ES cluster with auto data generation.
+fe01291 Added index count as extra data.
+83eade5 Fixed context loading.
+7dc0b1c Forcing rendered tool call output to be controlled by the operators/cli options if used.
+86cc8e0 Added support for tool call projections.
+ad08ea8 Added support for model options.
+0b4da05 Updated Ollama support for agentic loop

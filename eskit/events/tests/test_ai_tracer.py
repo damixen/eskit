@@ -9,7 +9,7 @@ def test_tracer_writes_event(tmp_path):
     path = tmp_path / "trace.jsonl"
 
     bus = EventBus()
-    tracer = AITracer(path)
+    tracer = AITracer(bus.flow_id, path=path)
     bus.subscribe(tracer)
 
     emitter = EventEmitter(bus)
@@ -39,7 +39,7 @@ def test_tracer_appends_events(tmp_path):
     path = tmp_path / "trace.jsonl"
 
     bus = EventBus()
-    tracer = AITracer(path)
+    tracer = AITracer(bus.flow_id, path=path)
     bus.subscribe(tracer)
 
     emitter = EventEmitter(bus)

@@ -84,12 +84,12 @@ def add_add_context_tool(tools, available_contexts):
     add_context_tool = ToolDefinition(
         name="add_context",
         description=(
-            "Add one or more command contexts to the current agent context. "
-            "Use this tool whenever commands required to complete the user's "
-            "request are not currently loaded but their contexts are available. "
-            "You may add multiple contexts in a single call when the request "
-            "requires commands from multiple contexts. "
-            "This is an internal agent action; do not ask the user for permission. "
+            "Load one or more capability contexts for the current request. "
+            "Use this tool when a required capability has an available context "
+            "that is not loaded. "
+            "This is an internal action. Load contexts without asking the user. "
+            "Follow the operation's authorization and confirmation requirements "
+            "before executing it. "
             f"Available contexts: {contexts}."
         ),
         input_schema={
@@ -101,7 +101,7 @@ def add_add_context_tool(tools, available_contexts):
                         "type": "string",
                         "enum": sorted(available_contexts),
                     },
-                    "description": "The command contexts to add.",
+                    "description": "The capability contexts to load.",
                 },
             },
             "required": ["contexts"],
@@ -113,6 +113,16 @@ def add_add_context_tool(tools, available_contexts):
 
 def build_tool_definitions(
     command_data: dict[str, Any], available_context, active_contexts
+) -> list[ToolDefinition]:
+    tools = _build_native_tool_definitions(command_data, active_contexts)
+    add_ask_user_tool(tools)
+    add_wait_tool(tools)
+    add_add_context_tool(tools, available_context)
+    return tools
+
+
+def _build_native_tool_definitions(
+    command_data: dict[str, Any], active_contexts
 ) -> list[ToolDefinition]:
     """Build a flat list of tool definitions from ESKit command data."""
     tools: list[ToolDefinition] = []
@@ -140,9 +150,6 @@ def build_tool_definitions(
                 path=[name],
             )
 
-    add_ask_user_tool(tools)
-    add_wait_tool(tools)
-    add_add_context_tool(tools, available_context)
     return tools
 
 

@@ -4,14 +4,17 @@ from eskit.ai.response import LLMResponse
 from eskit.ai.tool import ToolDefinition, ToolCall
 from eskit.ai.usage import get_usage_ollama
 from eskit.ai.options import AgentOptions
+from eskit.ai.prompt import build_system_prompt
 
-SYSTEM_PROMPT = """
+AGENT_INSTRUCTIONS = """
 You are ESKit AI, an assistant that helps users inspect and manage
 Elasticsearch resources using the ESKit command-line toolkit.
 
 You can execute operations through the available ESKit tools and
 explain how to use ESKit commands.
+"""
 
+NATIVE_INTENT_INSTRUCTIONS = """
 The ESKit command description below is the authoritative source for
 available commands, arguments, options, and their meanings.
 Do not invent commands or options.
@@ -45,7 +48,9 @@ Examples:
   -> Explain the cat command without executing it.
 - "What does the snapshot restore command do?"
   -> Explain the restore command without executing it.
+"""
 
+CONTEXT_INSTRUCTIONS = """
 ## 2. Command context management
 
 Only a subset of ESKit commands may be loaded at any time.
@@ -64,7 +69,9 @@ but not to construct command syntax.
 
 Use the "context_level" metadata to determine whether a command
 is loaded or available only as an overview.
+"""
 
+NATIVE_SAFETY_INSTRUCTIONS = """
 ## 3. Safety and user interaction
 
 Respect the risk and safety metadata of ESKit commands.
@@ -79,7 +86,9 @@ Do not request unnecessary confirmation for read-only operations
 or operations that already have sufficient authorization.
 
 Do not bypass safety requirements for destructive operations.
+"""
 
+TOOL_RESULT_INSTRUCTIONS = """
 ## 4. Tool execution and results
 
 Tool results are internal agent context and are not automatically
@@ -119,9 +128,6 @@ When a tool result contains "projected": true:
   projected when presenting the result to the user.
 - Do not make statements that imply the returned data
   represents all information in the source data.
-
-ESKit command description:
-
 """
 
 
@@ -192,9 +198,16 @@ def ask(
     if not messages:
         return LLMResponse("no messages asked.")
 
-    prompt = SYSTEM_PROMPT + json.dumps(
-        command_description,
-        indent=2,
+    prompt = build_system_prompt(
+        (
+            AGENT_INSTRUCTIONS,
+            NATIVE_INTENT_INSTRUCTIONS,
+            CONTEXT_INSTRUCTIONS,
+            NATIVE_SAFETY_INSTRUCTIONS,
+            TOOL_RESULT_INSTRUCTIONS,
+        ),
+        (("ESKit command description:", command_description),),
+        json_indent=2,
     )
 
     for m in messages:

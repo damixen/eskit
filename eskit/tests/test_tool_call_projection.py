@@ -1,6 +1,6 @@
 import pytest
 
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 from eskit.ai.tool import ToolCall
 from eskit.result import Result, ResultCode
@@ -74,6 +74,7 @@ def test_project_tool_result_cat_index():
         tool_call,
         result,
         options,
+        events=Mock(),
     )
 
     assert projected.value == [
