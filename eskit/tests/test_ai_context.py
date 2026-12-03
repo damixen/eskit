@@ -47,7 +47,8 @@ def test_loading_context_refreshes_native_tool_definitions():
 
 
 @pytest.mark.parametrize("provider", [helper_anthropic, helper_ollama])
-def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch):
+@pytest.mark.parametrize("with_mcp", [False, True])
+def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, with_mcp):
     class RequestCaptured(Exception):
         pass
 
@@ -58,6 +59,12 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch):
     else:
         monkeypatch.setattr(provider.ollama, "chat", send)
 
+    overview = {
+        "first": {
+            "description": "Aggregated telemetry.",
+            "metadata": {"context": "telemetry", "context_level": "overview"},
+        },
+    }
     messages = [{"role": "user", "content": "List cached indices"}]
     events = Mock()
     with pytest.raises(RequestCaptured):
@@ -69,6 +76,7 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch):
             dump_json=False,
             events=events,
             options={"count_input_token": False, "active_contexts": []},
+            mcp_overview=overview if with_mcp else {},
         )
 
     request = send.call_args.kwargs
@@ -85,3 +93,10 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch):
     assert '"commands": {}' in prompt
     assert '"projected": true' in prompt
     assert events.llm_prompt.call_args.kwargs["system_prompt"] == prompt
+    if with_mcp:
+        heading = "MCP capability overview:"
+        assert prompt.index(heading) > prompt.index("ESKit command description:")
+        assert '"context": "telemetry"' in prompt
+        assert "Do not request activation" in prompt
+    else:
+        assert "MCP capability overview:" not in prompt

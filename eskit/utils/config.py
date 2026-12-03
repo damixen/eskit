@@ -1,7 +1,8 @@
 import json
+from urllib.parse import urlsplit
 
 from eskit.error import ConfigError
-from eskit.config.types import Config
+from eskit.config.types import Config, MCPServerConfig
 
 
 def get_view_configs(config, views):
@@ -27,6 +28,71 @@ def get_reindex_mapping(config, name):
 def load_config(path) -> Config:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def parse_mcp_servers(
+    config: Config, native_contexts: frozenset[str]
+) -> dict[str, MCPServerConfig]:
+    servers = config.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ConfigError("mcp_servers must be an object.")
+
+    parsed: dict[str, MCPServerConfig] = {}
+    contexts = set(native_contexts)
+    for server_id, server in servers.items():
+        if not isinstance(server_id, str) or not server_id.strip():
+            raise ConfigError("mcp_servers keys must be nonempty strings.")
+        path = f"mcp_servers[{server_id!r}]"
+        if not isinstance(server, dict):
+            raise ConfigError(f"{path} must be an object.")
+
+        for field in ("context", "description", "url"):
+            value = server.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(f"{path}.{field} must be a nonempty string.")
+
+        context = server["context"]
+        if context in contexts:
+            raise ConfigError(f"{path}.context duplicates a native or MCP context.")
+        contexts.add(context)
+
+        enabled = server.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"{path}.enabled must be a boolean.")
+        transport = server.get("transport", "streamable_http")
+        if transport != "streamable_http":
+            raise ConfigError(f"{path}.transport must be streamable_http.")
+        headers = server.get("headers", {})
+        if not isinstance(headers, dict) or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            for name, value in headers.items()
+        ):
+            raise ConfigError(f"{path}.headers must map strings to strings.")
+
+        url = server["url"]
+        try:
+            endpoint = urlsplit(url)
+            valid_endpoint = (
+                endpoint.scheme in {"http", "https"}
+                and endpoint.hostname
+                and (endpoint.port is None or endpoint.port > 0)
+                and not any(char.isspace() or ord(char) < 32 for char in url)
+            )
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
+            raise ConfigError(f"{path}.url must be a valid HTTP(S) endpoint.")
+
+        parsed[server_id] = {
+            "context": context,
+            "description": server["description"],
+            "url": url,
+            "enabled": enabled,
+            "transport": transport,
+            "headers": headers.copy(),
+        }
+
+    return parsed
 
 
 def get_host_config(config, host_name):

@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 class HostConfig(TypedDict):
@@ -24,6 +24,15 @@ class AIModelConfig(TypedDict):
 class AIConfig(TypedDict):
     models: list[AIModelConfig]
 
+class MCPServerConfig(TypedDict):
+    context: str
+    description: str
+    url: str
+    enabled: NotRequired[bool]
+    transport: NotRequired[str]
+    headers: NotRequired[dict[str, str]]
+
+
 Config = TypedDict(
     "Config",
     {
@@ -31,6 +40,7 @@ Config = TypedDict(
         "views": dict,
         "reindex-configs": list[ReindexConfig],
         "ai": AIConfig,
+        "mcp_servers": NotRequired[dict[str, MCPServerConfig]],
     },
 )
 

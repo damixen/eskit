@@ -4,7 +4,7 @@ from eskit.ai.response import LLMResponse
 from eskit.ai.tool import ToolDefinition, ToolCall
 from eskit.ai.usage import get_usage_ollama
 from eskit.ai.options import AgentOptions
-from eskit.ai.prompt import build_system_prompt
+from eskit.ai.prompt import MCP_OVERVIEW_INSTRUCTIONS, build_system_prompt
 
 AGENT_INSTRUCTIONS = """
 You are ESKit AI, an assistant that helps users inspect and manage
@@ -193,6 +193,8 @@ def ask(
     dump_json,
     events,
     options: AgentOptions,
+    *,
+    mcp_overview=None,
 ):
 
     if not messages:
@@ -205,8 +207,12 @@ def ask(
             CONTEXT_INSTRUCTIONS,
             NATIVE_SAFETY_INSTRUCTIONS,
             TOOL_RESULT_INSTRUCTIONS,
+            MCP_OVERVIEW_INSTRUCTIONS if mcp_overview else "",
         ),
-        (("ESKit command description:", command_description),),
+        (
+            ("ESKit command description:", command_description),
+            ("MCP capability overview:", mcp_overview or None),
+        ),
         json_indent=2,
     )
 

@@ -32,7 +32,16 @@ MESSAGE_HANDLERS = {
 }
 
 
-def ask(messages, command_description, model, tools, events, options: AgentOptions):
+def ask(
+    messages,
+    command_description,
+    model,
+    tools,
+    events,
+    options: AgentOptions,
+    *,
+    mcp_overview=None,
+):
     handler = MODEL_HANDLERS.get(model)
 
     if handler is None:
@@ -46,6 +55,7 @@ def ask(messages, command_description, model, tools, events, options: AgentOptio
         dump_json=False,
         events=events,
         options=options,
+        mcp_overview=mcp_overview,
     )
 
 
@@ -69,6 +79,7 @@ def run_agent(
             tools=tools,
             events=events,
             options=options,
+            mcp_overview=context_builder.mcp_overview,
         )
 
         if not response.tool_calls:

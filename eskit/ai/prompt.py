@@ -3,6 +3,12 @@ from collections.abc import Iterable
 from typing import Any
 
 
+MCP_OVERVIEW_INSTRUCTIONS = (
+    "MCP capabilities are listed for reference. Activation is unavailable in this "
+    "ESKit version. Do not request activation or retry an unavailable MCP context."
+)
+
+
 def build_system_prompt(
     instruction_blocks: Iterable[str],
     capability_sections: Iterable[tuple[str, dict[str, Any] | None]],

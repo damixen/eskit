@@ -7,7 +7,7 @@ from eskit.ai.tool import ToolDefinition
 from eskit.ai.response import LLMResponse, ToolCall
 from eskit.events.generated import EventEmitter
 from eskit.ai.options import AgentOptions
-from eskit.ai.prompt import build_system_prompt
+from eskit.ai.prompt import MCP_OVERVIEW_INSTRUCTIONS, build_system_prompt
 
 AGENT_INSTRUCTIONS = """
 You are an AI assistant for ESKit.
@@ -114,6 +114,8 @@ def ask(
     dump_json,
     events: EventEmitter,
     options: AgentOptions,
+    *,
+    mcp_overview=None,
 ):
 
     if not messages:
@@ -135,8 +137,12 @@ def ask(
             NATIVE_COMMAND_INSTRUCTIONS,
             CONTEXT_INSTRUCTIONS,
             TOOL_RESULT_INSTRUCTIONS,
+            MCP_OVERVIEW_INSTRUCTIONS if mcp_overview else "",
         ),
-        (("ESKit command description:", command_description),),
+        (
+            ("ESKit command description:", command_description),
+            ("MCP capability overview:", mcp_overview or None),
+        ),
     )
 
     input_token_counts = {}
