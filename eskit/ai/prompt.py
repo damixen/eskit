@@ -3,9 +3,9 @@ from collections.abc import Iterable
 from typing import Any
 
 
-MCP_OVERVIEW_INSTRUCTIONS = (
-    "MCP capabilities are listed for reference. Activation is unavailable in this "
-    "ESKit version. Do not request activation or retry an unavailable MCP context."
+EXTERNAL_CAPABILITY_INSTRUCTIONS = (
+    "External capabilities listed at overview level are for reference. Do not request "
+    "activation of an overview-only capability or retry an unavailable context."
 )
 
 

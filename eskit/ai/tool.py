@@ -111,17 +111,7 @@ def add_add_context_tool(tools, available_contexts):
     tools.append(add_context_tool)
 
 
-def build_tool_definitions(
-    command_data: dict[str, Any], available_context, active_contexts
-) -> list[ToolDefinition]:
-    tools = _build_native_tool_definitions(command_data, active_contexts)
-    add_ask_user_tool(tools)
-    add_wait_tool(tools)
-    add_add_context_tool(tools, available_context)
-    return tools
-
-
-def _build_native_tool_definitions(
+def build_native_tool_definitions(
     command_data: dict[str, Any], active_contexts
 ) -> list[ToolDefinition]:
     """Build a flat list of tool definitions from ESKit command data."""

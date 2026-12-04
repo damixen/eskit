@@ -1040,9 +1040,6 @@ def project_tool_result(
     return projected_result
 
 
-MCP_ACTIVATION_UNAVAILABLE = "MCP context activation is unavailable in this ESKit version."
-
-
 def execute_command(
     tool_call: ToolCall,
     tools,
@@ -1076,22 +1073,32 @@ def execute_command(
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": "waited"}
             ai_ret = "waited"
         elif tool_call.name == "add_context":
-            requested = set(tool_call.arguments["contexts"])
-            mcp_requested = requested & context_builder.mcp_contexts
-            available = context_builder.available_contexts
-            native_requested = (requested & available) - mcp_requested
-            unknown = requested - available
-            for context in native_requested:
-                context_builder.add_context(context)
+            from eskit.ai.context import ActivationStatus
+
+            loaded = []
+            unavailable = []
+            unknown = []
+            messages = []
+            for context in sorted(set(tool_call.arguments["contexts"])):
+                outcome = context_builder.add_context(context)
+                if outcome.status is ActivationStatus.UNKNOWN:
+                    unknown.append(context)
+                elif outcome.status is ActivationStatus.UNAVAILABLE:
+                    unavailable.append(context)
+                    if outcome.message and outcome.message not in messages:
+                        messages.append(outcome.message)
+                else:
+                    loaded.append(context)
+
             ai_ret = "added"
-            if mcp_requested or unknown:
-                outcome = {"loaded_contexts": sorted(native_requested)}
-                if mcp_requested:
-                    outcome["unavailable_contexts"] = sorted(mcp_requested)
-                    outcome["message"] = MCP_ACTIVATION_UNAVAILABLE
+            if unavailable or unknown:
+                result = {"loaded_contexts": loaded}
+                if unavailable:
+                    result["unavailable_contexts"] = unavailable
+                    result["message"] = " ".join(messages)
                 if unknown:
-                    outcome["unknown_contexts"] = sorted(unknown)
-                ai_ret = json.dumps(outcome)
+                    result["unknown_contexts"] = unknown
+                ai_ret = json.dumps(result)
         else:
             from eskit.ai.tool import to_argparse
 
@@ -1173,7 +1180,13 @@ def resolve_tool_call_projections(args, views):
 
 
 def cmd_ai(args):
-    from eskit.ai.context import ContextToolBuilder, NATIVE_CONTEXTS
+    from eskit.ai.context import (
+        ContextToolBuilder,
+        ExternalContextLoader,
+        MCP_ACTIVATION_UNAVAILABLE,
+        NATIVE_CONTEXTS,
+        NativeContextLoader,
+    )
     from eskit.error import ConfigError
 
     try:
@@ -1190,11 +1203,9 @@ def cmd_ai(args):
             for server_id, server in mcp_servers.items()
             if server["enabled"]
         }
-        mcp_contexts = {
-            server["metadata"]["context"] for server in mcp_overview.values()
-        }
+        external_loader = ExternalContextLoader(mcp_overview)
         requested_mcp = set(getattr(args, "mcp_contexts", None) or ())
-        invalid_mcp = requested_mcp - mcp_contexts
+        invalid_mcp = requested_mcp - external_loader.available_contexts
         if invalid_mcp:
             names = ", ".join(sorted(invalid_mcp))
             raise ConfigError(f"--mcp-contexts requires enabled MCP context IDs: {names}")
@@ -1215,9 +1226,12 @@ def cmd_ai(args):
         )
 
     builder = ContextToolBuilder(
-        command_ir, set(args.contexts or ()), mcp_overview=mcp_overview
+        NativeContextLoader(command_ir, args.contexts or ()),
+        [external_loader] if mcp_overview else [],
     )
-    optimized_command_ir, tools, active_contexts = builder.build()
+    compiled = builder.get_context()
+    tools = list(compiled.tools)
+    optimized_command_ir = compiled.command_ir
 
     from eskit.ai.tool import tools_to_json
 
@@ -1280,7 +1294,7 @@ def cmd_ai(args):
         tool_call_output_mode=args.tool_call_output_mode or "raw",
         context_size=context_size,
         max_output_token=max_output_tokens,
-        active_contexts=list(active_contexts),
+        active_contexts=sorted(compiled.active_contexts),
         tool_call_projections=projections,
     )
 
@@ -1329,12 +1343,13 @@ def cmd_describe(args):
     with open(command_ir_path, "w", encoding="UTF-8") as f:
         json.dump(command_json, f)
 
-    from eskit.ai.context import ContextToolBuilder
+    from eskit.ai.context import ContextToolBuilder, NativeContextLoader
 
-    contexts = set(args.context)
-    # contexts.add("common")
-    builder = ContextToolBuilder(command_json, contexts)
-    optimized_command_ir, tools, active_contexts = builder.build()
+    builder = ContextToolBuilder(NativeContextLoader(command_json, args.context))
+    compiled = builder.get_context()
+    optimized_command_ir = compiled.command_ir
+    tools = list(compiled.tools)
+    active_contexts = set(compiled.active_contexts)
 
     optimized_command_ir_path = "optimized_command_ir.json"
 

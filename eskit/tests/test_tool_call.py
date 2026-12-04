@@ -1,6 +1,6 @@
 from unittest.mock import Mock
 
-from eskit.ai.context import ContextToolBuilder
+from eskit.ai.context import ContextToolBuilder, NativeContextLoader
 from eskit.ai.tool import ToolCall
 from eskit.cli import build_parser, describe_parser, execute_command
 from eskit.result import ResultCode
@@ -12,8 +12,8 @@ def test_execute_command_invalid_argument():
         name="cat",
         arguments={"kind": "index", "unknown": True},
     )
-    builder = ContextToolBuilder(describe_parser(build_parser()), {"cat"})
-    _, tools, _ = builder.get_context()
+    builder = ContextToolBuilder(NativeContextLoader(describe_parser(build_parser()), {"cat"}))
+    tools = list(builder.get_context().tools)
     events = Mock()
 
     response = execute_command(

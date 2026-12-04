@@ -4,7 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from eskit.ai.context import NATIVE_CONTEXTS, ContextToolBuilder
+from eskit.ai.context import (
+    NATIVE_CONTEXTS, ContextToolBuilder, ExternalContextLoader, NativeContextLoader,
+)
 from eskit.ai.response import ToolCall
 from eskit.cli import ExitCode, build_parser, describe_parser, execute_command
 from eskit.error import ConfigError
@@ -104,37 +106,43 @@ def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selec
 
     assert result == ExitCode.SUCCESS
     builder, = captured
-    _, tools, active = builder.get_context()
-    assert active == set(native)
+    compiled = builder.get_context()
+    tools = compiled.tools
+    assert compiled.active_contexts == set(native)
     assert ("activation is unavailable" in caplog.text) == bool(selection)
     advertised = tools[-1].input_schema["properties"]["contexts"]["items"]["enum"]
     assert set(advertised) == NATIVE_CONTEXTS | ({"telemetry"} if enabled else set())
-    assert builder.mcp_overview == ({
+    assert compiled.external_overview == ({
         "first": {
             "description": SERVER["description"],
             "metadata": {"context": "telemetry", "context_level": "overview"},
         },
     } if enabled else {})
-    baseline = ContextToolBuilder(describe_parser(build_parser()), set(native))
-    assert [tool.name for tool in tools] == [tool.name for tool in baseline.get_context()[1]]
+    baseline = ContextToolBuilder(NativeContextLoader(describe_parser(build_parser()), native))
+    assert [tool.name for tool in tools] == [tool.name for tool in baseline.get_context().tools]
 
 
-@pytest.mark.parametrize("requested", [["cat"], ["telemetry"], ["telemetry", "cat"]])
+@pytest.mark.parametrize(
+    "requested", [["cat"], ["telemetry"], ["telemetry", "cat", "unknown"], ["unknown"]]
+)
 def test_add_context_reports_unavailable_mcp_and_loads_native(requested):
     builder = ContextToolBuilder(
-        describe_parser(build_parser()),
-        mcp_overview={"first": {"metadata": {"context": "telemetry"}}},
+        NativeContextLoader(describe_parser(build_parser())),
+        [ExternalContextLoader({"first": {"metadata": {"context": "telemetry"}}})],
     )
     events = Mock()
     call = ToolCall(id="test", name="add_context", arguments={"contexts": requested})
-    response = execute_command(call, builder.get_context()[1], events, builder, {})
+    response = execute_command(call, list(builder.get_context().tools), events, builder, {})
     native = {"cat"} & set(requested)
-    assert builder.get_context()[2] == native
-    if "telemetry" in requested:
+    assert builder.get_context().active_contexts == native
+    if set(requested) - {"cat"}:
         payload = json.loads(response)
-        assert payload["unavailable_contexts"] == ["telemetry"]
         assert payload["loaded_contexts"] == sorted(native)
-        assert "activation is unavailable" in payload["message"]
+        if "telemetry" in requested:
+            assert payload["unavailable_contexts"] == ["telemetry"]
+            assert "activation is unavailable" in payload["message"]
+        if "unknown" in requested:
+            assert payload["unknown_contexts"] == ["unknown"]
     else:
         assert response == "added"
     events.tool_result.assert_called_once_with("add_context", response)

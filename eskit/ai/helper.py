@@ -40,7 +40,7 @@ def ask(
     events,
     options: AgentOptions,
     *,
-    mcp_overview=None,
+    external_overview=None,
 ):
     handler = MODEL_HANDLERS.get(model)
 
@@ -55,7 +55,7 @@ def ask(
         dump_json=False,
         events=events,
         options=options,
-        mcp_overview=mcp_overview,
+        external_overview=external_overview,
     )
 
 
@@ -70,16 +70,17 @@ def run_agent(
     messages = [{"role": "user", "content": question}]
 
     while True:
-        command_description, tools, active_contexts = context_builder.get_context()
-        options["active_contexts"] = list(active_contexts)
+        context = context_builder.get_context()
+        tools = list(context.tools)
+        options["active_contexts"] = sorted(context.active_contexts)
         response = ask(
             messages=messages,
-            command_description=command_description,
+            command_description=context.command_ir,
             model=model,
             tools=tools,
             events=events,
             options=options,
-            mcp_overview=context_builder.mcp_overview,
+            external_overview=context.external_overview,
         )
 
         if not response.tool_calls:
