@@ -22,6 +22,15 @@ AI_FUNCTION_CALL_COMPLETED = 1010
 AI_USER_INPUT_REQUESTED = 1011
 AI_USER_INPUT_RECEIVED = 1012
 AI_TOOL_RESULT_PROJECTED = 1013
+AI_CONTEXT_ACTIVATION_STARTED = 1014
+AI_CONTEXT_ACTIVATION_COMPLETED = 1015
+AI_CONTEXT_ACTIVATION_BLOCKED = 1016
+MCP_CONNECTION_STARTED = 1017
+MCP_CONNECTION_COMPLETED = 1018
+MCP_TOOL_DISCOVERY_STARTED = 1019
+MCP_TOOL_DISCOVERY_COMPLETED = 1020
+MCP_SESSION_ENDED = 1021
+MCP_CLEANUP_COMPLETED = 1022
 
 class EventEmitter:
     def __init__(self, bus: EventBus) -> None:
@@ -223,5 +232,104 @@ class EventEmitter:
                 "fields": fields,
                 "result": result,
                 "projection_stats": projection_stats,
+            },
+        )
+
+    def context_activation_started(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            AI_CONTEXT_ACTIVATION_STARTED,
+            {
+                "details": details,
+            },
+        )
+
+    def context_activation_completed(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            AI_CONTEXT_ACTIVATION_COMPLETED,
+            {
+                "details": details,
+            },
+        )
+
+    def context_activation_blocked(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            AI_CONTEXT_ACTIVATION_BLOCKED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_connection_started(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_CONNECTION_STARTED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_connection_completed(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_CONNECTION_COMPLETED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_tool_discovery_started(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_TOOL_DISCOVERY_STARTED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_tool_discovery_completed(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_TOOL_DISCOVERY_COMPLETED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_session_ended(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_SESSION_ENDED,
+            {
+                "details": details,
+            },
+        )
+
+    def mcp_cleanup_completed(
+        self,
+        details: dict,
+    ) -> None:
+        self._emit(
+            MCP_CLEANUP_COMPLETED,
+            {
+                "details": details,
             },
         )

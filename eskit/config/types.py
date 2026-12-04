@@ -24,6 +24,11 @@ class AIModelConfig(TypedDict):
 class AIConfig(TypedDict):
     models: list[AIModelConfig]
 
+class MCPToolFilter(TypedDict, total=False):
+    include: list[str]
+    exclude: list[str]
+
+
 class MCPServerConfig(TypedDict):
     context: str
     description: str
@@ -31,6 +36,8 @@ class MCPServerConfig(TypedDict):
     enabled: NotRequired[bool]
     transport: NotRequired[str]
     headers: NotRequired[dict[str, str]]
+    max_tools: NotRequired[int]
+    filter: NotRequired[MCPToolFilter]
 
 
 Config = TypedDict(

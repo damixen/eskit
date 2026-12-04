@@ -113,6 +113,69 @@
                 "result": "Any",
                 "projection_stats": "Any"
             }
+        },
+        "1014": {
+            "type": "ai.context_activation_started",
+            "description": "Context preparation started",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1015": {
+            "type": "ai.context_activation_completed",
+            "description": "Context preparation and validation ended",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1016": {
+            "type": "ai.context_activation_blocked",
+            "description": "Context activation budget exhausted",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1017": {
+            "type": "mcp.connection_started",
+            "description": "MCP connection attempt started",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1018": {
+            "type": "mcp.connection_completed",
+            "description": "MCP connection attempt or reuse ended",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1019": {
+            "type": "mcp.tool_discovery_started",
+            "description": "MCP discovery started",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1020": {
+            "type": "mcp.tool_discovery_completed",
+            "description": "MCP discovery ended",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1021": {
+            "type": "mcp.session_ended",
+            "description": "MCP startup or session interrupted",
+            "parameters": {
+                "details": "dict"
+            }
+        },
+        "1022": {
+            "type": "mcp.cleanup_completed",
+            "description": "MCP scope exited",
+            "parameters": {
+                "details": "dict"
+            }
         }
     }
 }

@@ -5,8 +5,9 @@ from unittest.mock import Mock
 import pytest
 
 from eskit.ai.context import (
-    NATIVE_CONTEXTS, ContextToolBuilder, ExternalContextLoader, NativeContextLoader,
+    NATIVE_CONTEXTS, ContextToolBuilder, NativeContextLoader,
 )
+from eskit.ai.mcp_context import MCPContextLoader
 from eskit.ai.response import ToolCall
 from eskit.cli import ExitCode, build_parser, describe_parser, execute_command
 from eskit.error import ConfigError
@@ -33,7 +34,7 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
         NATIVE_CONTEXTS,
     )
     assert parsed["first"] == {
-        **SERVER, "enabled": True, "transport": "streamable_http",
+        **SERVER, "enabled": True, "transport": "streamable_http", "max_tools": 50, "filter": {},
     }
     assert parsed["second"]["headers"] == {}
 
@@ -49,6 +50,10 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
         ({"enabled": 1}, "enabled"),
         ({"transport": "stdio"}, "transport"),
         ({"headers": {"Authorization": 12}}, "headers"),
+        ({"max_tools": True}, "max_tools"),
+        ({"max_tools": 0}, "max_tools"),
+        ({"filter": {"include": "one"}}, "filter"),
+        ({"filter": {"exclude": [1]}}, "filter"),
     ],
 )
 def test_mcp_config_rejects_invalid_fields_without_connection_values(updates, field):
@@ -70,7 +75,7 @@ def test_mcp_config_rejects_duplicate_context_in_disabled_entry():
     ("enabled", "selection", "native", "valid"),
     [
         (True, [], [], True),
-        (True, ["telemetry"], sorted(NATIVE_CONTEXTS), True),
+        (True, [], sorted(NATIVE_CONTEXTS), True),
         (True, ["missing"], [], False),
         (False, [], [], True),
         (False, ["telemetry"], [], False),
@@ -78,7 +83,7 @@ def test_mcp_config_rejects_duplicate_context_in_disabled_entry():
 )
 def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selection, native, valid):
     def reject_network(*args, **kwargs):
-        pytest.fail("Phase 1A attempted a network connection")
+        pytest.fail("Overview-only invocation attempted a network connection")
 
     monkeypatch.setattr(socket.socket, "connect", reject_network)
     config = tmp_path / "config.json"
@@ -109,7 +114,6 @@ def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selec
     compiled = builder.get_context()
     tools = compiled.tools
     assert compiled.active_contexts == set(native)
-    assert ("activation is unavailable" in caplog.text) == bool(selection)
     advertised = tools[-1].input_schema["properties"]["contexts"]["items"]["enum"]
     assert set(advertised) == NATIVE_CONTEXTS | ({"telemetry"} if enabled else set())
     assert compiled.external_overview == ({
@@ -128,7 +132,8 @@ def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selec
 def test_add_context_reports_unavailable_mcp_and_loads_native(requested):
     builder = ContextToolBuilder(
         NativeContextLoader(describe_parser(build_parser())),
-        [ExternalContextLoader({"first": {"metadata": {"context": "telemetry"}}})],
+        [MCPContextLoader({"first": SERVER}, Mock())],
+        restricted_contexts=frozenset({"telemetry"}),
     )
     events = Mock()
     call = ToolCall(id="test", name="add_context", arguments={"contexts": requested})
@@ -146,3 +151,37 @@ def test_add_context_reports_unavailable_mcp_and_loads_native(requested):
     else:
         assert response == "added"
     events.tool_result.assert_called_once_with("add_context", response)
+
+
+def test_fabricated_mcp_tool_call_is_rejected_before_native_dispatch(monkeypatch):
+    dispatch = Mock()
+    monkeypatch.setattr("eskit.ai.tool.to_argparse", dispatch)
+    events = Mock()
+    call = ToolCall(id="test", name="mcp__first__echo", arguments={"message": "example"})
+    result = json.loads(execute_command(call, [], events, Mock(), {}))
+    assert not result["success"]
+    assert "MCP tool execution is unavailable" in result["message"]
+    dispatch.assert_not_called()
+    events.tool_call.assert_called_once_with(call.name, {})
+
+
+def test_executor_reports_failed_and_blocked_contexts():
+    from eskit.ai.context import ActivationStatus, ContextActivation
+
+    builder = Mock()
+    builder.add_context.side_effect = [
+        ContextActivation(ActivationStatus.LOADED),
+        ContextActivation(ActivationStatus.FAILED, "Discovery failed.", "discovery_failed", 0),
+        ContextActivation(ActivationStatus.BLOCKED, "Attempts exhausted.", "attempt_limit", 0),
+    ]
+    call = ToolCall(id="test", name="add_context",
+                    arguments={"contexts": ["second", "first", "cat", "second"]})
+    payload = json.loads(execute_command(call, [], Mock(), builder, {}))
+    assert payload["loaded_contexts"] == ["cat"]
+    assert payload["failed_contexts"] == [{
+        "context": "first", "message": "Discovery failed.",
+        "reason": "discovery_failed", "attempts_remaining": 0,
+    }]
+    assert payload["blocked_contexts"][0]["context"] == "second"
+    assert [call.args[0] for call in builder.add_context.call_args_list] == ["cat", "first", "second"]
+    assert all(call.kwargs == {"model_requested": True} for call in builder.add_context.call_args_list)

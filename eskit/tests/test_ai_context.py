@@ -3,6 +3,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from mcp.types import ListToolsResult, Tool
 
 from eskit.ai import helper_anthropic, helper_ollama
 from eskit.ai.context import (
@@ -10,10 +11,12 @@ from eskit.ai.context import (
     ContextActivation,
     ContextToolBuilder,
     ExternalContextBuildResult,
-    ExternalContextLoader,
+    ContextPreparationError,
+    PreparedContext,
     NativeContextLoader,
 )
 from eskit.ai.helper import run_agent
+from eskit.ai.mcp_context import MCPContextLoader
 from eskit.ai.tool import ToolDefinition
 from eskit.ai.prompt import build_system_prompt
 from eskit.cli import build_parser, describe_parser
@@ -58,8 +61,8 @@ def test_loading_context_refreshes_native_tool_definitions():
 
 
 @pytest.mark.parametrize("provider", [helper_anthropic, helper_ollama])
-@pytest.mark.parametrize("with_mcp", [False, True])
-def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, with_mcp):
+@pytest.mark.parametrize("state", ["none", "overview", "active"])
+def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, state):
     class RequestCaptured(Exception):
         pass
 
@@ -70,16 +73,23 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, with_m
     else:
         monkeypatch.setattr(provider.ollama, "chat", send)
 
-    overview = {
-        "first": {
-            "description": "Aggregated telemetry.",
-            "metadata": {"context": "telemetry", "context_level": "overview"},
-        },
-    }
+    manager = Mock()
+    manager.connect.return_value.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="echo", input_schema={"type": "object"})]
+    )
+    loader = MCPContextLoader(
+        {"first": {"context": "telemetry", "description": "Aggregated telemetry.",
+                   "url": "https://example.invalid/private", "headers": {"secret": "token"}}},
+        manager,
+    )
+    with_mcp = state != "none"
     builder = ContextToolBuilder(
         NativeContextLoader({"commands": {}}),
-        [ExternalContextLoader(overview)] if with_mcp else [],
+        [loader] if with_mcp else [],
+        restricted_contexts=loader.available_contexts if with_mcp else frozenset(),
     )
+    if state == "active":
+        assert builder.add_context("telemetry").status is ActivationStatus.LOADED
     question = "List cached indices"
     messages = [{"role": "user", "content": question}]
     events = Mock()
@@ -120,6 +130,10 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, with_m
         assert prompt.index(heading) > prompt.index("ESKit command description:")
         assert '"context": "telemetry"' in prompt
         assert "activation of an overview-only capability" in prompt
+        assert f'"context_level": "{state}"' in prompt
+        assert "MCP tools cannot be executed" in prompt
+        assert "example.invalid" not in prompt
+        assert "mcp__first__echo" not in str(request["tools"])
     else:
         assert "External capability overview:" not in prompt
 
@@ -140,16 +154,22 @@ class SyntheticLoader:
     def active_contexts(self):
         return self._active
 
-    def load_context(self, context):
+    def prepare_context(self, context):
         self.load_calls.append(context)
         if context == "unavailable":
-            return ContextActivation(ActivationStatus.UNAVAILABLE, "Unavailable in fixture.")
-        self._active = frozenset({context})
-        return ContextActivation(ActivationStatus.LOADED)
+            raise ContextPreparationError("fixture_error", "Unavailable in fixture.")
+        active = self._active | {context}
+        return PreparedContext(context, self._build(active), active)
+
+    def commit_context(self, prepared):
+        self._active = prepared.active_contexts
 
     def build(self):
         self.build_calls += 1
-        tools = [ToolDefinition(self.tool_name, "Test only", {"type": "object"})] if self._active else []
+        return self._build(self._active)
+
+    def _build(self, active):
+        tools = [ToolDefinition(self.tool_name, "Test only", {"type": "object"})] if active else []
         return ExternalContextBuildResult(
             tools=tools,
             overview={self.context: {"context": self.context}},
@@ -167,7 +187,7 @@ def test_external_activation_routes_and_invalidates_only_on_success():
     assert initial.external_overview == {"synthetic": {"context": "synthetic"}}
     assert builder.add_context("missing").status is ActivationStatus.UNKNOWN
     assert builder.add_context("unavailable") == ContextActivation(
-        ActivationStatus.UNAVAILABLE, "Unavailable in fixture."
+        ActivationStatus.FAILED, "Unavailable in fixture.", "fixture_error", 2
     )
     assert builder.get_context() is initial
 
@@ -181,7 +201,7 @@ def test_external_activation_routes_and_invalidates_only_on_success():
     ]
     assert builder.add_context("synthetic").status is ActivationStatus.ALREADY_ACTIVE
     assert builder.get_context() is compiled
-    assert loader.build_calls == 2
+    assert loader.build_calls == 1
     assert loader.load_calls == ["unavailable", "synthetic"]
 
 
@@ -208,13 +228,18 @@ def test_builder_rejects_duplicate_context_ownership():
 @pytest.mark.parametrize("tool_name", ["cat", "add_context"])
 def test_builder_does_not_publish_tool_collisions(tool_name):
     native = NativeContextLoader(describe_parser(build_parser()), ["cat"])
-    builder = ContextToolBuilder(native, [SyntheticLoader(tool_name=tool_name)])
+    loader = SyntheticLoader(tool_name=tool_name)
+    builder = ContextToolBuilder(native, [loader])
     initial = builder.get_context()
 
-    builder.add_context("synthetic")
-    with pytest.raises(ValueError, match=f"Duplicate tool name: '{tool_name}'"):
-        builder.get_context()
-    assert initial.active_contexts == {"cat"}
+    outcome = builder.add_context("synthetic")
+    assert outcome.status is ActivationStatus.FAILED
+    assert outcome.reason == "duplicate_tool"
+    assert builder.get_context() is initial
+    assert not loader.active_contexts
+    loader.tool_name = "calculate"
+    assert builder.add_context("synthetic").status is ActivationStatus.LOADED
+    assert builder.get_context().active_contexts == {"cat", "synthetic"}
 
 
 def test_ai_output_only_and_describe_export_same_native_context(tmp_path, monkeypatch):
@@ -236,3 +261,18 @@ def test_ai_output_only_and_describe_export_same_native_context(tmp_path, monkey
     )
     assert (tmp_path / "tools.json").read_text() == (tmp_path / "export" / "tools.json").read_text()
     assert ast.literal_eval((tmp_path / "export" / "active_context.txt").read_text()) == {"cat"}
+
+
+def test_attempt_budget_skips_unknown_and_blocks_without_preparing_again():
+    loader = SyntheticLoader()
+    builder = ContextToolBuilder(NativeContextLoader({"commands": {}}), [loader])
+    first = builder.get_context()
+    assert builder.add_context("missing").status is ActivationStatus.UNKNOWN
+    for remaining in (2, 1, 0):
+        outcome = builder.add_context("unavailable")
+        assert outcome.status is ActivationStatus.FAILED
+        assert outcome.attempts_remaining == remaining
+        assert builder.get_context() is first
+    assert builder.add_context("unavailable").status is ActivationStatus.BLOCKED
+    assert loader.load_calls == ["unavailable"] * 3
+    assert builder.add_context("synthetic").status is ActivationStatus.LOADED

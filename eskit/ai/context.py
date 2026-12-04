@@ -1,8 +1,8 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 from eskit.ai.tool import (
     ToolDefinition,
@@ -18,6 +18,10 @@ from eskit.command.passes import (
     SelectContexts,
     run_passes,
 )
+
+
+if TYPE_CHECKING:
+    from mcp.types import Tool
 
 
 NATIVE_CONTEXTS = frozenset(
@@ -38,7 +42,9 @@ NATIVE_CONTEXTS = frozenset(
     }
 )
 
-MCP_ACTIVATION_UNAVAILABLE = "MCP context activation is unavailable in this ESKit version."
+MCP_TOOL_PREFIX = "mcp__"
+MCP_ACTIVATION_UNAVAILABLE = "MCP context activation is unavailable to the model in this version."
+_MAX_ACTIVATION_ATTEMPTS = 3
 
 
 class ActivationStatus(Enum):
@@ -46,17 +52,34 @@ class ActivationStatus(Enum):
     ALREADY_ACTIVE = auto()
     UNAVAILABLE = auto()
     UNKNOWN = auto()
+    FAILED = auto()
+    BLOCKED = auto()
 
 
 @dataclass(frozen=True)
 class ContextActivation:
     status: ActivationStatus
     message: str = ""
+    reason: str = ""
+    attempts_remaining: int | None = None
+
+
+class ContextPreparationError(ValueError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class MCPToolBinding:
+    server_id: str
+    remote_tool_name: str
 
 
 @dataclass
 class ContextBuildResult:
     tools: list[ToolDefinition]
+    bindings: dict[str, MCPToolBinding] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass
@@ -67,9 +90,17 @@ class NativeContextBuildResult(ContextBuildResult):
 @dataclass
 class ExternalContextBuildResult(ContextBuildResult):
     overview: dict[str, Any]
+    original_tools: dict[str, tuple["Tool", ...]] = field(default_factory=dict)
 
 
 BuildResultT = TypeVar("BuildResultT", bound=ContextBuildResult, covariant=True)
+
+
+@dataclass(frozen=True)
+class PreparedContext(Generic[BuildResultT]):
+    context_id: str
+    build_result: BuildResultT
+    active_contexts: frozenset[str]
 
 
 class ContextLoader(Protocol[BuildResultT]):
@@ -81,8 +112,12 @@ class ContextLoader(Protocol[BuildResultT]):
     @property
     def active_contexts(self) -> frozenset[str]: ...
 
-    def load_context(self, context: str) -> ContextActivation:
-        """Activate a known, inactive ID. Failure leaves loader state intact."""
+    def prepare_context(self, context: str) -> PreparedContext[BuildResultT]:
+        """Prepare a known, inactive ID without publishing changes."""
+        ...
+
+    def commit_context(self, prepared: PreparedContext[ContextBuildResult]) -> None:
+        """Publish a validated candidate by local assignment only."""
         ...
 
     def build(self) -> BuildResultT: ...
@@ -93,6 +128,7 @@ class CompiledContext:
     _command_ir: dict[str, Any]
     _external_overview: dict[str, Any]
     _tools: tuple[ToolDefinition, ...]
+    _bindings: dict[str, MCPToolBinding]
     active_contexts: frozenset[str]
     available_contexts: frozenset[str]
 
@@ -109,12 +145,21 @@ class CompiledContext:
         return deepcopy(self._tools)
 
 
+    @property
+    def bindings(self) -> dict[str, MCPToolBinding]:
+        return self._bindings.copy()
+
+    @property
+    def provider_tools(self) -> tuple[ToolDefinition, ...]:
+        return deepcopy(tuple(tool for tool in self._tools if tool.name not in self._bindings))
+
+
 class NativeContextLoader:
     def __init__(
         self, command_ir: dict[str, Any], contexts: Iterable[str] = ()
     ) -> None:
         self._command_ir = command_ir
-        self._active_contexts = set(contexts)
+        self._active_contexts = frozenset(contexts)
         unknown = self._active_contexts - NATIVE_CONTEXTS
         if unknown:
             raise ValueError(f"Unknown native contexts: {', '.join(sorted(unknown))}")
@@ -127,46 +172,26 @@ class NativeContextLoader:
     def active_contexts(self) -> frozenset[str]:
         return frozenset(self._active_contexts)
 
-    def load_context(self, context: str) -> ContextActivation:
-        self._active_contexts.add(context)
-        return ContextActivation(ActivationStatus.LOADED)
+    def prepare_context(self, context: str) -> PreparedContext[NativeContextBuildResult]:
+        active = self._active_contexts | {context}
+        return PreparedContext(context, self._build(active), active)
+
+    def commit_context(self, prepared: PreparedContext[ContextBuildResult]) -> None:
+        self._active_contexts = prepared.active_contexts
 
     def build(self) -> NativeContextBuildResult:
+        return self._build(self._active_contexts)
+
+    def _build(self, active: frozenset[str]) -> NativeContextBuildResult:
         passes = [
-            SelectContexts(self._active_contexts),
+            SelectContexts(active),
             ContextOverviewPass(self._command_ir),
             RemoveUnnecessaryFields(),
             DeduplicateCommonArgs(),
         ]
         command_ir = run_passes(self._command_ir, passes)
-        tools = build_native_tool_definitions(command_ir, self._active_contexts)
+        tools = build_native_tool_definitions(command_ir, active)
         return NativeContextBuildResult(tools=tools, command_ir=command_ir)
-
-
-class ExternalContextLoader:
-    """Advertise locally configured MCP capabilities at overview level."""
-
-    def __init__(self, overview: dict[str, Any]) -> None:
-        self._overview = deepcopy(overview)
-        self._available_contexts = frozenset(
-            server["metadata"]["context"] for server in self._overview.values()
-        )
-        if len(self._available_contexts) != len(self._overview):
-            raise ValueError("Duplicate context ownership in external overview.")
-
-    @property
-    def available_contexts(self) -> frozenset[str]:
-        return self._available_contexts
-
-    @property
-    def active_contexts(self) -> frozenset[str]:
-        return frozenset()
-
-    def load_context(self, context: str) -> ContextActivation:
-        return ContextActivation(ActivationStatus.UNAVAILABLE, MCP_ACTIVATION_UNAVAILABLE)
-
-    def build(self) -> ExternalContextBuildResult:
-        return ExternalContextBuildResult(tools=[], overview=deepcopy(self._overview))
 
 
 class ContextToolBuilder:
@@ -174,7 +199,13 @@ class ContextToolBuilder:
         self,
         native_context_loader: ContextLoader[NativeContextBuildResult],
         external_context_loaders: Iterable[ContextLoader[ExternalContextBuildResult]] = (),
+        *,
+        restricted_contexts: frozenset[str] = frozenset(),
+        observe: Callable[[str, dict], None] | None = None,
     ) -> None:
+        self._restricted_contexts = restricted_contexts
+        self._observe = observe
+        self._attempts: dict[str, int] = {}
         self._native_loader = native_context_loader
         self._external_loaders = tuple(external_context_loaders)
         self._loaders = (self._native_loader, *self._external_loaders)
@@ -187,17 +218,47 @@ class ContextToolBuilder:
         self._context: CompiledContext | None = None
 
     def build(self) -> CompiledContext:
-        native = self._native_loader.build()
+        self._context = self._compile()
+        return self._context
+
+    def _compile(
+        self,
+        owner: ContextLoader[ContextBuildResult] | None = None,
+        prepared: PreparedContext[ContextBuildResult] | None = None,
+    ) -> CompiledContext:
+        native = (
+            prepared.build_result
+            if prepared is not None and owner is self._native_loader
+            else self._native_loader.build()
+        )
+        if not isinstance(native, NativeContextBuildResult):
+            raise RuntimeError("Native loader returned an invalid build result.")
         tools = list(native.tools)
+        if native.bindings or any(tool.name.startswith(MCP_TOOL_PREFIX) for tool in tools):
+            raise ContextPreparationError("reserved_namespace", "Native tools use the reserved MCP namespace.")
         overview = {}
+        bindings: dict[str, MCPToolBinding] = {}
         for loader in self._external_loaders:
-            external = loader.build()
+            external = prepared.build_result if prepared is not None and owner is loader else loader.build()
+            if not isinstance(external, ExternalContextBuildResult):
+                raise RuntimeError("External loader returned an invalid build result.")
             duplicate_entries = overview.keys() & external.overview.keys()
             if duplicate_entries:
                 names = ", ".join(sorted(duplicate_entries))
-                raise ValueError(f"Duplicate external overview entries: {names}.")
+                raise ContextPreparationError("overview_collision", f"Duplicate external overview entries: {names}.")
             overview.update(external.overview)
             tools.extend(external.tools)
+            mcp_names = {tool.name for tool in external.tools if tool.name.startswith(MCP_TOOL_PREFIX)}
+            expected_bindings = {
+                f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}": MCPToolBinding(server_id, tool.name)
+                for server_id, definitions in external.original_tools.items()
+                for tool in definitions
+            }
+            if mcp_names != external.bindings.keys() or external.bindings != expected_bindings:
+                raise ContextPreparationError("invalid_bindings", "MCP definitions and bindings do not match.")
+            if bindings.keys() & external.bindings.keys():
+                raise ContextPreparationError("duplicate_tool", "Duplicate MCP tool name.")
+            bindings.update(external.bindings)
 
         available = frozenset(self._owners)
         add_ask_user_tool(tools)
@@ -206,31 +267,79 @@ class ContextToolBuilder:
         names = set()
         for tool in tools:
             if tool.name in names:
-                raise ValueError(f"Duplicate tool name: {tool.name!r}.")
+                raise ContextPreparationError("duplicate_tool", f"Duplicate tool name: {tool.name!r}.")
             names.add(tool.name)
 
-        self._context = CompiledContext(
+        active = frozenset().union(*(
+            prepared.active_contexts if prepared is not None and owner is loader else loader.active_contexts
+            for loader in self._loaders
+        ))
+        return CompiledContext(
             deepcopy(native.command_ir),
             deepcopy(overview),
             deepcopy(tuple(tools)),
-            frozenset().union(*(loader.active_contexts for loader in self._loaders)),
+            bindings,
+            active,
             available,
         )
-        return self._context
 
     def get_context(self) -> CompiledContext:
         if self._context is None:
             return self.build()
         return self._context
 
-    def add_context(self, context: str) -> ContextActivation:
+    def add_context(self, context: str, *, model_requested: bool = False) -> ContextActivation:
         loader = self._owners.get(context)
         if loader is None:
             return ContextActivation(ActivationStatus.UNKNOWN)
+        if model_requested and context in self._restricted_contexts:
+            return ContextActivation(ActivationStatus.UNAVAILABLE, MCP_ACTIVATION_UNAVAILABLE)
         if context in loader.active_contexts:
             return ContextActivation(ActivationStatus.ALREADY_ACTIVE)
 
-        outcome = loader.load_context(context)
-        if outcome.status is ActivationStatus.LOADED:
-            self._context = None
-        return outcome
+        attempts = self._attempts.get(context, 0)
+        remaining = _MAX_ACTIVATION_ATTEMPTS - attempts
+        if not remaining:
+            result = ContextActivation(
+                ActivationStatus.BLOCKED, "Context activation attempt limit reached.",
+                "attempt_limit", 0,
+            )
+            self._emit_activation("context_activation_blocked", context, result)
+            return result
+
+        self._attempts[context] = attempts + 1
+        if self._observe:
+            self._observe("context_activation_started", {"context": context, "attempt": attempts + 1})
+        try:
+            prepared = loader.prepare_context(context)
+            if (
+                prepared.context_id != context
+                or prepared.active_contexts != loader.active_contexts | {context}
+            ):
+                raise RuntimeError("Loader returned an invalid prepared context.")
+            compiled = self._compile(loader, prepared)
+            loader.commit_context(prepared)
+            self._context = compiled
+        except ContextPreparationError as failure:
+            result = ContextActivation(ActivationStatus.FAILED, str(failure), failure.reason, remaining - 1)
+        except BaseException as failure:
+            if self._observe:
+                reason = "unexpected_error" if isinstance(failure, Exception) else "interrupted"
+                self._observe("context_activation_completed", {
+                    "context": context, "outcome": reason, "attempts_remaining": remaining - 1,
+                })
+            raise
+        else:
+            result = ContextActivation(ActivationStatus.LOADED)
+
+        self._emit_activation("context_activation_completed", context, result)
+        return result
+
+    def _emit_activation(self, event: str, context: str, result: ContextActivation) -> None:
+        if self._observe:
+            self._observe(event, {
+                "context": context,
+                "outcome": result.status.name.lower(),
+                "reason": result.reason,
+                "attempts_remaining": result.attempts_remaining,
+            })

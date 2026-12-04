@@ -1,7 +1,9 @@
 import asyncio
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 import traceback
+from unittest.mock import Mock
 
 import pytest
 from anyio.from_thread import start_blocking_portal
@@ -62,7 +64,7 @@ def sdk(monkeypatch):
             if state.barriers.get("cleanup") == self.url:
                 raise RuntimeError(SECRET)
 
-        async def list_tools(self):
+        async def list_tools(self, *, cursor=None):
             assert self.loop is asyncio.get_running_loop()
             if state.barriers.get("request"):
                 raise RuntimeError(SECRET)
@@ -165,7 +167,8 @@ def test_borrowed_portal_survives_close(sdk):
 
 
 def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog):
-    with MCPClientManager({"a": server("a"), "b": server("b")}) as manager:
+    observe = Mock()
+    with MCPClientManager({"a": server("a"), "b": server("b")}, observe=observe) as manager:
         assert not sdk.events
         a = manager.connect("a")
         sdk.barriers["https://b.example"] = RuntimeError(SECRET)
@@ -179,6 +182,9 @@ def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog)
         del sdk.barriers["https://b.example"]
         b = manager.connect("b")
         assert b is manager.connect("b")
+        observe.assert_called_with("mcp.connection_completed", {
+            "server_id": "b", "attempt": 0, "outcome": "reused", "duration_ms": 0,
+        })
         manager.disconnect("a")
         manager.disconnect("a")
         assert b.list_tools() is TOOLS
@@ -287,3 +293,192 @@ def test_manager_closes_portal_after_first_connection_fails(sdk, caplog):
         ("portal-close", None),
     ]
     assert not sdk.portal_threads[0].is_alive()
+
+
+def test_transient_connect_timeout_retries_after_cleanup(sdk, monkeypatch):
+    url = "https://a.example"
+    sdk.barriers[url] = mcp_client.httpx2.ConnectTimeout(SECRET)
+    observe = Mock()
+
+    def wait(delay):
+        assert delay == 1
+        assert sdk.events[-2:] == [("http-close", None), ("portal-close", None)]
+        assert not sdk.portal_threads[0].is_alive()
+        del sdk.barriers[url]
+
+    monkeypatch.setattr(mcp_client, "sleep", wait)
+    client = MCPClient(url)
+    try:
+        client.connect(observe=observe)
+        assert client.is_connected
+        assert [data["outcome"] for event, data in (call.args for call in observe.call_args_list)
+                if event == "mcp.connection_completed"] == ["connect_timeout", "connected"]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_attempts", "reason"),
+    [(401, 1, "authentication_rejected"), (403, 1, "authentication_rejected"),
+     (503, 2, "service_unavailable")],
+)
+def test_real_sdk_classifies_http_handshake_failures(monkeypatch, status, expected_attempts, reason):
+    import httpx2
+
+    methods = []
+
+    def respond(request):
+        method = json.loads(request.content)["method"]
+        methods.append(method)
+        return httpx2.Response(status)
+
+    async_client = httpx2.AsyncClient
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx2.MockTransport(respond), **kwargs,
+    ))
+    monkeypatch.setattr(mcp_client, "sleep", Mock())
+    observe = Mock()
+    client = MCPClient("https://example.invalid")
+    with pytest.raises(MCPClientError) as error:
+        client.connect(observe=observe)
+    assert error.value.reason == reason
+    assert not client.is_connected
+    assert methods.count("server/discover") == expected_attempts
+    assert [data["outcome"] for event, data in (call.args for call in observe.call_args_list)
+            if event == "mcp.connection_completed"] == [reason] * expected_attempts
+
+
+@pytest.mark.parametrize("mode", ["output", "provider", "failure", "interrupt", "native"])
+def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatch, caplog, mode):
+    from eskit.ai import helper
+    from eskit.cli import build_parser
+
+    monkeypatch.chdir(tmp_path)
+    config = {
+        "mcp_servers": {
+            "a": {
+                **server("a", headers={"Authorization": "Bearer ${PHASE_2B_TOKEN}"}),
+                "context": "telemetry",
+            },
+        },
+    }
+    config["mcp_servers"]["a"]["filter"] = {"include": ["echo", "missing-tool"]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setenv("PHASE_2B_TOKEN", SECRET)
+    agent = Mock()
+    if mode == "failure":
+        sdk.barriers["request"] = True
+    elif mode == "interrupt":
+        agent.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(helper, "run_agent", agent)
+    command = [
+        "ai", "Question" if mode != "output" else "", "--host", "test",
+        "--config", "config.json", "--contexts", "cat",
+        "--output-command-json", "ir.json", "--trace", "--trace-path", "trace.jsonl",
+    ]
+    if mode != "native":
+        command.extend(["--mcp-contexts", "telemetry"])
+    args = build_parser().parse_args(command)
+
+    if mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            args.function(args)
+    else:
+        outcome = args.function(args)
+        if mode == "failure":
+            assert not outcome.success
+        else:
+            assert outcome == 0
+
+    trace = (tmp_path / "trace.jsonl").read_text()
+    assert SECRET not in trace
+    assert "https://a.example" not in trace
+    assert "Authorization" not in trace
+    assert "remote_tool_name" not in trace
+    events = [json.loads(line) for line in trace.splitlines()]
+    types = [event["type"] for event in events]
+    assert not set(types) & {
+        "ai.connection_started", "ai.connection_completed",
+        "ai.discovery_started", "ai.discovery_completed",
+        "ai.mcp_session_ended", "ai.mcp_cleanup_completed",
+    }
+    if mode == "native":
+        assert not sdk.portal_threads
+        assert not any(name.startswith("mcp.") for name in types)
+        agent.assert_called_once()
+        return
+
+    assert not sdk.portal_threads[0].is_alive()
+    assert types[:3] == [
+        "ai.context_activation_started", "mcp.tool_discovery_started", "mcp.connection_started",
+    ]
+    assert "mcp.cleanup_completed" in types
+    assert types.count("mcp.connection_completed") == 1
+    assert types.count("mcp.tool_discovery_completed") == 1
+
+    if mode == "failure":
+        agent.assert_not_called()
+        assert "ai.run_started" not in types
+        assert not (tmp_path / "ir.json").exists()
+        assert not (tmp_path / "tools.json").exists()
+        assert "ai.error" in types
+        return
+
+    assert "did not return requested tools: ['missing-tool']" in caplog.text
+    exported = json.loads((tmp_path / "tools.json").read_text())
+    assert [tool["name"] for tool in exported] == [
+        "cat", "mcp__a__echo", "ask_user", "wait_tool", "add_context",
+    ]
+    assert "mcp__a__echo" not in (tmp_path / "ir.json").read_text()
+    if mode == "output":
+        agent.assert_not_called()
+        assert "ai.run_started" not in types
+    else:
+        agent.assert_called_once()
+        assert types.index("ai.context_activation_completed") < types.index("ai.run_started")
+        assert "mcp__a__echo" not in trace
+        assert ("mcp.session_ended" in types) == (mode == "interrupt")
+
+
+def test_real_sdk_paginates_through_official_transport(monkeypatch):
+    import httpx2
+
+    cursors = []
+
+    def respond(request):
+        if request.method != "POST":
+            return httpx2.Response(405)
+        payload = json.loads(request.content)
+        method = payload["method"]
+        if method == "server/discover":
+            response = {"error": {"code": -32601, "message": "Method not found"}}
+        elif method == "initialize":
+            response = {"result": {
+                "protocolVersion": payload["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }}
+        elif method == "notifications/initialized":
+            return httpx2.Response(202)
+        elif method == "tools/list":
+            cursor = (payload.get("params") or {}).get("cursor")
+            cursors.append(cursor)
+            response = {"result": {
+                "tools": [{"name": "first" if cursor is None else "second",
+                           "inputSchema": {"type": "object"}}],
+            }}
+            if cursor is None:
+                response["result"]["nextCursor"] = "opaque"
+        else:
+            pytest.fail(f"Unexpected MCP method: {method}")
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], **response})
+
+    async_client = httpx2.AsyncClient
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx2.MockTransport(respond), **kwargs,
+    ))
+    with MCPClient("https://example.invalid") as client:
+        first = client.list_tools(timeout=5)
+        second = client.list_tools(cursor=first.next_cursor, timeout=5)
+    assert [tool.name for tool in (*first.tools, *second.tools)] == ["first", "second"]
+    assert cursors == [None, "opaque"]

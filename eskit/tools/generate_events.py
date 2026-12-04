@@ -100,7 +100,8 @@ def event_constant(event_type: str) -> str:
 
 
 def method_name(event_type: str) -> str:
-    return event_type.split(".", 1)[1]
+    namespace, name = event_type.split(".", 1)
+    return f"mcp_{name}" if namespace == "mcp" else name
 
 
 def python_type(type_name: str) -> str:
@@ -177,7 +178,7 @@ def generate_emitter(registry: dict) -> list[str]:
     ]
 
     for event in registry["events"].values():
-        if event["type"].startswith("ai."):
+        if event["type"].startswith(("ai.", "mcp.")):
             lines.extend(generate_event_method(event))
 
     return lines

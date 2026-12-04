@@ -1,0 +1,99 @@
+"""Discovery-backed MCP context preparation for internal activation and exports."""
+
+from copy import deepcopy
+import re
+from typing import cast
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+from eskit.ai.context import (
+    MCP_TOOL_PREFIX,
+    ContextBuildResult,
+    ContextPreparationError,
+    ExternalContextBuildResult,
+    MCPToolBinding,
+    PreparedContext,
+)
+from eskit.ai.tool import ToolDefinition
+from eskit.clients.mcp_client import MCPClientError, MCPObserver
+from eskit.clients.mcp_client_manager import MCPClientManager
+from eskit.clients.mcp_discovery import discover_mcp_tools
+from eskit.config.types import MCPServerConfig
+
+
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class MCPContextLoader:
+    def __init__(
+        self,
+        servers: dict[str, MCPServerConfig],
+        manager: MCPClientManager,
+        *,
+        observe: MCPObserver | None = None,
+    ):
+        self._servers = {key: server for key, server in servers.items() if server.get("enabled", True)}
+        self._owners = {server["context"]: key for key, server in self._servers.items()}
+        if len(self._owners) != len(self._servers):
+            raise ValueError("Duplicate MCP context ownership.")
+        self._manager = manager
+        self._observe = observe
+        overview = {
+            key: {
+                "description": server["description"],
+                "metadata": {"context": server["context"], "context_level": "overview"},
+            }
+            for key, server in self._servers.items()
+        }
+        self._state: tuple[ExternalContextBuildResult, frozenset[str]] = (
+            ExternalContextBuildResult([], overview), frozenset(),
+        )
+
+    @property
+    def available_contexts(self) -> frozenset[str]:
+        return frozenset(self._owners)
+
+    @property
+    def active_contexts(self) -> frozenset[str]:
+        return self._state[1]
+
+    def build(self) -> ExternalContextBuildResult:
+        return deepcopy(self._state[0])
+
+    def prepare_context(self, context: str) -> PreparedContext[ExternalContextBuildResult]:
+        server_id = self._owners[context]
+        try:
+            discovered = discover_mcp_tools(
+                self._manager, server_id, self._servers[server_id], observe=self._observe,
+            )
+        except MCPClientError as failure:
+            # The client exposes only sanitized diagnostics.
+            raise ContextPreparationError(failure.reason, str(failure)) from None
+
+        result = self.build()
+        for tool in discovered.tools:
+            name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
+            if not tool.name or not _TOOL_NAME.fullmatch(name):
+                raise ContextPreparationError(
+                    "invalid_tool_name", "A selected MCP tool has an unsupported generated name."
+                )
+            if name in result.bindings:
+                raise ContextPreparationError("duplicate_tool", "Duplicate generated MCP tool name.")
+            try:
+                if tool.input_schema.get("type") != "object":
+                    raise SchemaError("Expected an object schema.")
+                Draft202012Validator.check_schema(tool.input_schema)
+            except SchemaError:
+                raise ContextPreparationError(
+                    "invalid_tool_schema", "A selected MCP tool has an invalid input schema."
+                ) from None
+            result.tools.append(ToolDefinition(name, tool.description or "", deepcopy(tool.input_schema)))
+            result.bindings[name] = MCPToolBinding(server_id, tool.name)
+
+        result.original_tools[server_id] = deepcopy(discovered.tools)
+        result.overview[server_id]["metadata"]["context_level"] = "active"
+        return PreparedContext(context, result, self.active_contexts | {context})
+
+    def commit_context(self, prepared: PreparedContext[ContextBuildResult]) -> None:
+        self._state = (cast(ExternalContextBuildResult, prepared.build_result), prepared.active_contexts)

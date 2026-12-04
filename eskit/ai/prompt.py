@@ -4,8 +4,9 @@ from typing import Any
 
 
 EXTERNAL_CAPABILITY_INSTRUCTIONS = (
-    "External capabilities listed at overview level are for reference. Do not request "
-    "activation of an overview-only capability or retry an unavailable context."
+    "MCP capabilities shown here are for reference, including internally active contexts. "
+    "MCP tools cannot be executed in this version. Do not request activation of an "
+    "overview-only capability or retry an unavailable context."
 )
 
 

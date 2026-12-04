@@ -69,3 +69,30 @@ def test_tracer_appends_events(tmp_path):
 
     assert first["data"]["tool"] == "index_create"
     assert second["data"]["tool"] == "wait_tool"
+
+
+def test_mcp_event_names_keep_their_existing_trace_ids(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    bus = EventBus()
+    bus.subscribe(AITracer(bus.flow_id, path=path))
+    emitter = EventEmitter(bus)
+    expected = {
+        1014: ("ai.context_activation_started", emitter.context_activation_started),
+        1015: ("ai.context_activation_completed", emitter.context_activation_completed),
+        1016: ("ai.context_activation_blocked", emitter.context_activation_blocked),
+        1017: ("mcp.connection_started", emitter.mcp_connection_started),
+        1018: ("mcp.connection_completed", emitter.mcp_connection_completed),
+        1019: ("mcp.tool_discovery_started", emitter.mcp_tool_discovery_started),
+        1020: ("mcp.tool_discovery_completed", emitter.mcp_tool_discovery_completed),
+        1021: ("mcp.session_ended", emitter.mcp_session_ended),
+        1022: ("mcp.cleanup_completed", emitter.mcp_cleanup_completed),
+    }
+    details = {"example": "preserved"}
+    for _, emit in expected.values():
+        emit(details)
+
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(event["type_id"], event["type"]) for event in records] == [
+        (event_id, name) for event_id, (name, _) in expected.items()
+    ]
+    assert all(record["data"] == {"details": details} for record in records)

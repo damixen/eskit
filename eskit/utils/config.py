@@ -69,6 +69,19 @@ def parse_mcp_servers(
         ):
             raise ConfigError(f"{path}.headers must map strings to strings.")
 
+        max_tools = server.get("max_tools", 50)
+        if type(max_tools) is not int or max_tools < 1:
+            raise ConfigError(f"{path}.max_tools must be a positive integer.")
+
+        tool_filter = server.get("filter", {})
+        if not isinstance(tool_filter, dict) or tool_filter.keys() - {"include", "exclude"}:
+            raise ConfigError(f"{path}.filter must contain only include and exclude lists.")
+        for field, names in tool_filter.items():
+            if not isinstance(names, list) or any(
+                not isinstance(name, str) or not name.strip() for name in names
+            ):
+                raise ConfigError(f"{path}.filter.{field} must be a list of nonempty strings.")
+
         url = server["url"]
         try:
             endpoint = urlsplit(url)
@@ -90,6 +103,8 @@ def parse_mcp_servers(
             "enabled": enabled,
             "transport": transport,
             "headers": headers.copy(),
+            "max_tools": max_tools,
+            "filter": {field: names.copy() for field, names in tool_filter.items()},
         }
 
     return parsed

@@ -4,6 +4,7 @@ import json
 import logging
 import shutil
 import time
+import sys
 from typing import Any
 from pathlib import Path
 from venv import logger
@@ -1048,10 +1049,20 @@ def execute_command(
     options: AgentOptions,
 ):
 
+    from eskit.ai.context import ActivationStatus, MCP_TOOL_PREFIX
+
     parser = build_parser()
     command_ir = describe_parser(parser)
 
     if tool_call:
+
+        if tool_call.name.startswith(MCP_TOOL_PREFIX):
+            events.tool_call(tool_call.name, {})
+            response = result_to_ai_response(Result.fail(
+                ResultCode.INVALID_ARGUMENT, "MCP tool execution is unavailable in this version."
+            ))
+            events.tool_result(tool_call.name, response)
+            return response
 
         events.tool_call(tool_call.name, tool_call.arguments)
         ai_ret = None
@@ -1073,31 +1084,43 @@ def execute_command(
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": "waited"}
             ai_ret = "waited"
         elif tool_call.name == "add_context":
-            from eskit.ai.context import ActivationStatus
-
             loaded = []
             unavailable = []
             unknown = []
             messages = []
+            failed = []
+            blocked = []
             for context in sorted(set(tool_call.arguments["contexts"])):
-                outcome = context_builder.add_context(context)
+                outcome = context_builder.add_context(context, model_requested=True)
                 if outcome.status is ActivationStatus.UNKNOWN:
                     unknown.append(context)
                 elif outcome.status is ActivationStatus.UNAVAILABLE:
                     unavailable.append(context)
                     if outcome.message and outcome.message not in messages:
                         messages.append(outcome.message)
-                else:
+                elif outcome.status in {ActivationStatus.LOADED, ActivationStatus.ALREADY_ACTIVE}:
                     loaded.append(context)
+                elif outcome.status in {ActivationStatus.FAILED, ActivationStatus.BLOCKED}:
+                    target = failed if outcome.status is ActivationStatus.FAILED else blocked
+                    target.append({
+                        "context": context,
+                        "reason": outcome.reason,
+                        "message": outcome.message,
+                        "attempts_remaining": outcome.attempts_remaining,
+                    })
 
             ai_ret = "added"
-            if unavailable or unknown:
+            if unavailable or unknown or failed or blocked:
                 result = {"loaded_contexts": loaded}
                 if unavailable:
                     result["unavailable_contexts"] = unavailable
                     result["message"] = " ".join(messages)
                 if unknown:
                     result["unknown_contexts"] = unknown
+                if failed:
+                    result["failed_contexts"] = failed
+                if blocked:
+                    result["blocked_contexts"] = blocked
                 ai_ret = json.dumps(result)
         else:
             from eskit.ai.tool import to_argparse
@@ -1180,93 +1203,103 @@ def resolve_tool_call_projections(args, views):
 
 
 def cmd_ai(args):
-    from eskit.ai.context import (
-        ContextToolBuilder,
-        ExternalContextLoader,
-        MCP_ACTIVATION_UNAVAILABLE,
-        NATIVE_CONTEXTS,
-        NativeContextLoader,
-    )
+    from contextlib import nullcontext
+
+    from eskit.ai.context import ActivationStatus, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
     from eskit.error import ConfigError
 
     try:
         app_context = load_command_context(args)
         mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS)
-        mcp_overview = {
-            server_id: {
-                "description": server["description"],
-                "metadata": {
-                    "context": server["context"],
-                    "context_level": "overview",
-                },
-            }
-            for server_id, server in mcp_servers.items()
-            if server["enabled"]
-        }
-        external_loader = ExternalContextLoader(mcp_overview)
+        enabled = frozenset(server["context"] for server in mcp_servers.values() if server["enabled"])
         requested_mcp = set(getattr(args, "mcp_contexts", None) or ())
-        invalid_mcp = requested_mcp - external_loader.available_contexts
+        invalid_mcp = requested_mcp - enabled
         if invalid_mcp:
             names = ", ".join(sorted(invalid_mcp))
             raise ConfigError(f"--mcp-contexts requires enabled MCP context IDs: {names}")
-    except ESKitError as e:
-        logger.error("%s", e)
+    except ESKitError as error:
+        logger.error("%s", error)
         return Result.fail(ResultCode.INTERNAL_ERROR, "Failed to load context.")
 
-    # print("app_context.config:", app_context.config)
+    registry = EventRegistry()
+    bus = EventBus()
+    bus.subscribe(AICLIListener(verbose=args.verbose, registry=registry))
+    if args.trace:
+        bus.subscribe(AITracer(
+            bus.flow_id, Path(args.trace_path) if args.trace_path else None, registry=registry,
+        ))
+    events = EventEmitter(bus)
 
-    parser = build_parser()
-    command_ir = describe_parser(parser)
+    command_ir = describe_parser(build_parser())
 
-    if requested_mcp:
-        logger.warning(
-            "%s Requested contexts remain at overview level: %s",
-            MCP_ACTIVATION_UNAVAILABLE,
-            ", ".join(sorted(requested_mcp)),
-        )
+    def observe(event, data):
+        getattr(events, event.replace(".", "_"))(data)
+        if event == "mcp.tool_discovery_completed" and data["missing_includes"]:
+            logger.warning(
+                "MCP server %r did not return requested tools: %r",
+                data["server_id"], data["missing_includes"],
+            )
 
-    builder = ContextToolBuilder(
-        NativeContextLoader(command_ir, args.contexts or ()),
-        [external_loader] if mcp_overview else [],
-    )
-    compiled = builder.get_context()
-    tools = list(compiled.tools)
-    optimized_command_ir = compiled.command_ir
+    from eskit.clients.mcp_client import MCPClientError
 
+    manager_scope = nullcontext()
+    if enabled:
+        from eskit.ai.mcp_context import MCPContextLoader
+        from eskit.clients.mcp_client_manager import MCPClientManager
+
+        manager_scope = MCPClientManager(mcp_servers, observe=observe)
+
+    try:
+        with manager_scope as manager:
+            loaders = [MCPContextLoader(mcp_servers, manager, observe=observe)] if manager else []
+            builder = ContextToolBuilder(
+                NativeContextLoader(command_ir, args.contexts or ()),
+                loaders,
+                restricted_contexts=enabled,
+                observe=observe,
+            )
+            for context in sorted(requested_mcp):
+                outcome = builder.add_context(context)
+                if outcome.status is not ActivationStatus.LOADED:
+                    raise MCPClientError(
+                        f"MCP context {context!r} failed to activate: {outcome.message}",
+                        reason=outcome.reason,
+                    )
+            return _run_ai_session(args, app_context, command_ir, builder, events)
+    except MCPClientError as error:
+        logger.error("%s", error)
+        events.error(str(error))
+        for note in getattr(error, "__notes__", ()):
+            events.error(note)
+        return Result.fail(ResultCode.INTERNAL_ERROR, str(error))
+    except BaseException as error:
+        if requested_mcp:
+            try:
+                events.mcp_session_ended({
+                    "outcome": "unexpected_error" if isinstance(error, Exception) else "interrupted",
+                })
+            except Exception:
+                error.add_note("MCP session outcome could not be recorded.")
+        raise
+
+
+def _run_ai_session(args, app_context, command_ir, builder, event_emitter):
     from eskit.ai.tool import tools_to_json
 
+    compiled = builder.get_context()
+    optimized_command_ir = compiled.command_ir
     if args.output_command_json:
-        with open("tools.json", "w", encoding="UTF-8") as f:
-            f.write(tools_to_json(tools))
-
-    if args.output_command_json:
-        with open(args.output_command_json, "w", encoding="UTF-8") as f:
-            json.dump(optimized_command_ir, f)
+        with open("tools.json", "w", encoding="UTF-8") as file:
+            file.write(tools_to_json(list(compiled.tools)))
+        with open(args.output_command_json, "w", encoding="UTF-8") as file:
+            json.dump(optimized_command_ir, file)
+        with open("external_overview.json", "w", encoding="UTF-8") as file:
+            json.dump(compiled.external_overview, file)
 
     if not args.question:
         return ExitCode.SUCCESS
 
-    eventRegistry = EventRegistry()
-    consoleListener = AICLIListener(verbose=args.verbose, registry=eventRegistry)
-    bus = EventBus()
-    bus.subscribe(consoleListener)
-
-    if args.trace:
-        aiTracer = AITracer(
-            bus.flow_id,
-            Path(args.trace_path) if args.trace_path else None,
-            registry=eventRegistry,
-        )
-        bus.subscribe(aiTracer)
-
-    client = {
-        "version": __version__,
-        **get_git_info(),
-    }
-
-    git_info = get_git_info()
-
-    client = {"version": __version__, **git_info}
+    client = {"version": __version__, **get_git_info()}
 
     from eskit.ai.helper import run_agent
     from eskit.ai.options import AgentOptions
@@ -1287,7 +1320,7 @@ def cmd_ai(args):
         "max_output_tokens"
     )
 
-    projections = resolve_tool_call_projections(args, app_context.config["views"])
+    projections = resolve_tool_call_projections(args, app_context.config.get("views", {}))
 
     options = AgentOptions(
         count_input_token=args.trace,
@@ -1298,22 +1331,21 @@ def cmd_ai(args):
         tool_call_projections=projections,
     )
 
-    eventEmitter = EventEmitter(bus)
-    eventEmitter.run_started(
+    event_emitter.run_started(
         args.model,
         command_ir,
         optimized_command_ir,
-        tools=tools,
+        tools=list(compiled.provider_tools),
         client=client,
         options=options,
     )
 
-    result = run_agent(
+    run_agent(
         question=args.question,
         model=args.model,
         context_builder=builder,
         executor=execute_command,
-        events=eventEmitter,
+        events=event_emitter,
         options=options,
     )
 
@@ -1385,6 +1417,7 @@ def cmd_root(args):
         print(__version__)
     else:
         print("Please use -h/--help for more information.")
+    return ExitCode.SUCCESS
 
 
 def serialize_default(value):
@@ -2207,7 +2240,7 @@ def build_parser():
     return p
 
 
-def main():
+def main() -> ExitCode:
 
     args = build_parser().parse_args()
 
@@ -2215,27 +2248,27 @@ def main():
 
     init(CACHE_ROOT)
 
-    configure_logging(args.verbose, args.debug)
+    configure_logging(getattr(args, "verbose", False), getattr(args, "debug", False))
 
     result = args.function(args)
+    if isinstance(result, ExitCode):
+        return result
 
     ai_mode = hasattr(args, "ai") or (args.command == "ai")
 
     from eskit.render.renderer import render_result
 
-    if ai_mode:
-        # print("result:", result)
-        pass
-    else:
+    if not ai_mode:
         render_result(args, result)
-        if result.code == ResultCode.CANCELED:
-            return ExitCode.CANCELED
 
-        if result.code != ResultCode.SUCCESS:
-            return ExitCode.FAILURE
+    if result.code == ResultCode.CANCELED:
+        return ExitCode.CANCELED
+
+    if result.code != ResultCode.SUCCESS:
+        return ExitCode.FAILURE
 
     return ExitCode.SUCCESS
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

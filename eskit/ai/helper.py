@@ -71,7 +71,7 @@ def run_agent(
 
     while True:
         context = context_builder.get_context()
-        tools = list(context.tools)
+        tools = list(context.provider_tools)
         options["active_contexts"] = sorted(context.active_contexts)
         response = ask(
             messages=messages,
