@@ -1,0 +1,143 @@
+"""Session-scoped registry for blocking MCP clients sharing one portal."""
+
+from collections.abc import Mapping
+from contextlib import ExitStack
+import os
+import re
+
+from anyio.from_thread import start_blocking_portal
+
+from eskit.clients.mcp_client import MCPClient, MCPClientError
+from eskit.config.types import MCPServerConfig
+
+
+_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}")
+
+
+class MCPClientManager:
+    """Own clients and their portal from a single synchronous caller.
+
+    Unknown IDs raise MCPClientError. get() also raises for disconnected IDs.
+    disconnect() is idempotent for known IDs. close() resets the manager for reuse.
+    """
+
+    def __init__(self, servers: Mapping[str, MCPServerConfig]):
+        self._servers = servers
+        self._clients: dict[str, MCPClient] = {}
+        self._portal = None
+        self._runtime = ExitStack()
+
+    def _server(self, server_id: str) -> MCPServerConfig:
+        if server_id not in self._servers:
+            raise MCPClientError(f"Unknown MCP server ID {server_id!r}.")
+        return self._servers[server_id]
+
+    def connect(self, server_id: str) -> MCPClient:
+        server = self._server(server_id)
+        if not server.get("enabled", True):
+            raise MCPClientError(f"MCP server {server_id!r} is disabled.")
+
+        existing = self._clients.get(server_id)
+        if existing is not None and existing.is_connected:
+            return existing
+        self._clients.pop(server_id, None)
+
+        def resolve(match: re.Match[str]) -> str:
+            value = os.getenv(match[1])
+            if not value:
+                raise MCPClientError(
+                    f"MCP server {server_id!r} requires environment variable {match[1]!r}."
+                )
+            return value
+
+        headers = {
+            name: _ENV_REFERENCE.sub(resolve, value)
+            for name, value in server.get("headers", {}).items()
+        }
+
+        if self._portal is None:
+            try:
+                self._portal = self._runtime.enter_context(
+                    start_blocking_portal(backend="asyncio")
+                )
+            except Exception:
+                pass
+            if self._portal is None:
+                raise MCPClientError(
+                    f"MCP server {server_id!r} could not start the client runtime."
+                ) from None
+
+        client = MCPClient(server["url"], headers=headers, portal=self._portal)
+        try:
+            client.connect()
+        except MCPClientError as failure:
+            notes = getattr(failure, "__notes__", ())
+        else:
+            self._clients[server_id] = client
+            return client
+
+        error = MCPClientError(f"MCP server {server_id!r} connection initialization failed.")
+        for note in notes:
+            error.add_note(note)
+        raise error from None
+
+    def get(self, server_id: str) -> MCPClient:
+        self._server(server_id)
+        client = self._clients.get(server_id)
+        if client is None or not client.is_connected:
+            raise MCPClientError(f"MCP server {server_id!r} is not connected.")
+        return client
+
+    def disconnect(self, server_id: str):
+        self._server(server_id)
+        client = self._clients.pop(server_id, None)
+        if client is not None:
+            try:
+                client.close()
+            except MCPClientError:
+                pass
+            else:
+                return
+            raise MCPClientError(f"MCP server {server_id!r} cleanup failed.") from None
+
+    def close(self):
+        clients, self._clients = self._clients, {}
+        runtime, self._runtime = self._runtime, ExitStack()
+        self._portal = None
+
+        failures = []
+        interruption = None
+        for server_id, client in reversed(clients.items()):
+            try:
+                client.close()
+            except BaseException as error:
+                failures.append(f"MCP server {server_id!r} cleanup failed.")
+                if interruption is None and not isinstance(error, Exception):
+                    interruption = error
+        try:
+            runtime.close()
+        except BaseException as error:
+            failures.append("MCP client runtime cleanup failed.")
+            if interruption is None and not isinstance(error, Exception):
+                interruption = error
+
+        if failures:
+            error = interruption or MCPClientError("MCP manager cleanup failed.")
+            for failure in failures:
+                error.add_note(failure)
+            raise error from None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except BaseException as failure:
+                exc.add_note("MCP manager cleanup also failed.")
+                for note in getattr(failure, "__notes__", ()):
+                    exc.add_note(note)
+        return False

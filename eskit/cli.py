@@ -16,7 +16,7 @@ from eskit.result import ResultCode, Result, result_to_ai_response
 from eskit.resource_type import ResourceType
 from eskit.utils.paths import CACHE_ROOT, ensure_root, root_dir, DEMO_DIR
 from eskit.version import __cache_format_version__
-from eskit.utils.config import load_config
+from eskit.utils.config import load_config, parse_mcp_servers
 from eskit.config.types import Config
 from eskit.error import ESKitError, ConfigNotFoundError, CurrentHostNotFoundError
 from eskit.cache.store import check_cache_version
@@ -1040,6 +1040,9 @@ def project_tool_result(
     return projected_result
 
 
+MCP_ACTIVATION_UNAVAILABLE = "MCP context activation is unavailable in this ESKit version."
+
+
 def execute_command(
     tool_call: ToolCall,
     tools,
@@ -1073,10 +1076,22 @@ def execute_command(
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": "waited"}
             ai_ret = "waited"
         elif tool_call.name == "add_context":
-            for context in tool_call.arguments["contexts"]:
+            requested = set(tool_call.arguments["contexts"])
+            mcp_requested = requested & context_builder.mcp_contexts
+            available = context_builder.available_contexts
+            native_requested = (requested & available) - mcp_requested
+            unknown = requested - available
+            for context in native_requested:
                 context_builder.add_context(context)
-            ret = {"success": True, "code": "SUCCESS", "message": "", "value": "added"}
             ai_ret = "added"
+            if mcp_requested or unknown:
+                outcome = {"loaded_contexts": sorted(native_requested)}
+                if mcp_requested:
+                    outcome["unavailable_contexts"] = sorted(mcp_requested)
+                    outcome["message"] = MCP_ACTIVATION_UNAVAILABLE
+                if unknown:
+                    outcome["unknown_contexts"] = sorted(unknown)
+                ai_ret = json.dumps(outcome)
         else:
             from eskit.ai.tool import to_argparse
 
@@ -1158,9 +1173,31 @@ def resolve_tool_call_projections(args, views):
 
 
 def cmd_ai(args):
+    from eskit.ai.context import ContextToolBuilder, NATIVE_CONTEXTS
+    from eskit.error import ConfigError
 
     try:
         app_context = load_command_context(args)
+        mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS)
+        mcp_overview = {
+            server_id: {
+                "description": server["description"],
+                "metadata": {
+                    "context": server["context"],
+                    "context_level": "overview",
+                },
+            }
+            for server_id, server in mcp_servers.items()
+            if server["enabled"]
+        }
+        mcp_contexts = {
+            server["metadata"]["context"] for server in mcp_overview.values()
+        }
+        requested_mcp = set(getattr(args, "mcp_contexts", None) or ())
+        invalid_mcp = requested_mcp - mcp_contexts
+        if invalid_mcp:
+            names = ", ".join(sorted(invalid_mcp))
+            raise ConfigError(f"--mcp-contexts requires enabled MCP context IDs: {names}")
     except ESKitError as e:
         logger.error("%s", e)
         return Result.fail(ResultCode.INTERNAL_ERROR, "Failed to load context.")
@@ -1170,12 +1207,16 @@ def cmd_ai(args):
     parser = build_parser()
     command_ir = describe_parser(parser)
 
-    from eskit.ai.context import ContextToolBuilder
+    if requested_mcp:
+        logger.warning(
+            "%s Requested contexts remain at overview level: %s",
+            MCP_ACTIVATION_UNAVAILABLE,
+            ", ".join(sorted(requested_mcp)),
+        )
 
-    contexts = set()
-    if args.contexts:
-        contexts = set(args.contexts)
-    builder = ContextToolBuilder(command_ir, contexts)
+    builder = ContextToolBuilder(
+        command_ir, set(args.contexts or ()), mcp_overview=mcp_overview
+    )
     optimized_command_ir, tools, active_contexts = builder.build()
 
     from eskit.ai.tool import tools_to_json
@@ -2060,26 +2101,18 @@ def build_parser():
         help="Enable AI tracing to write out ai events to a file. Default path is auto generated in .eskit/traces.",
     )
     ai_parser.add_argument("--trace-path", help="Enable AI trace file path.")
+    from eskit.ai.context import NATIVE_CONTEXTS
+
     ai_parser.add_argument(
         "--contexts",
         nargs="+",
-        choices=[
-            # "common",
-            "init",
-            "pull",
-            "cat",
-            "host",
-            "snapshot",
-            "index",
-            "repository",
-            "archive",
-            "reindex",
-            "ilm",
-            "archive",
-            "task",
-            "job",
-            "status",
-        ],
+        choices=sorted(NATIVE_CONTEXTS),
+    )
+    ai_parser.add_argument(
+        "--mcp-contexts",
+        nargs="+",
+        metavar="CONTEXT",
+        help="Select enabled MCP contexts from the configuration.",
     )
     ai_parser.add_argument(
         "--tool-call-output-mode",
