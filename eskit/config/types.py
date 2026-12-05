@@ -1,4 +1,4 @@
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class HostConfig(TypedDict):
@@ -29,7 +29,13 @@ class MCPToolFilter(TypedDict, total=False):
     exclude: list[str]
 
 
-class MCPServerConfig(TypedDict):
+class MCPConfirmationConfig(TypedDict, total=False):
+    policy: Literal["strict", "trusted"]
+    pre_confirmed: list[str]
+    require_confirmation: list[str]
+
+
+class MCPServerConfig(MCPConfirmationConfig):
     context: str
     description: str
     url: str

@@ -1,5 +1,6 @@
 import json
 from urllib.parse import urlsplit
+from typing import TypeGuard
 
 from eskit.error import ConfigError
 from eskit.config.types import Config, MCPServerConfig
@@ -28,6 +29,12 @@ def get_reindex_mapping(config, name):
 def load_config(path) -> Config:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def is_tool_name_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(
+        isinstance(name, str) and bool(name.strip()) for name in value
+    )
 
 
 def parse_mcp_servers(
@@ -77,10 +84,23 @@ def parse_mcp_servers(
         if not isinstance(tool_filter, dict) or tool_filter.keys() - {"include", "exclude"}:
             raise ConfigError(f"{path}.filter must contain only include and exclude lists.")
         for field, names in tool_filter.items():
-            if not isinstance(names, list) or any(
-                not isinstance(name, str) or not name.strip() for name in names
-            ):
+            if not is_tool_name_list(names):
                 raise ConfigError(f"{path}.filter.{field} must be a list of nonempty strings.")
+
+        policy = server.get("policy", "strict")
+        if policy not in ("strict", "trusted"):
+            raise ConfigError(f"{path}.policy must be strict or trusted.")
+
+        pre_confirmed = server.get("pre_confirmed", [])
+        require_confirmation = server.get("require_confirmation", [])
+        if not is_tool_name_list(pre_confirmed):
+            raise ConfigError(f"{path}.pre_confirmed must be a list of nonempty strings.")
+        if not is_tool_name_list(require_confirmation):
+            raise ConfigError(f"{path}.require_confirmation must be a list of nonempty strings.")
+        if policy == "trusted" and pre_confirmed:
+            raise ConfigError(f"{path}.pre_confirmed must be empty under trusted policy.")
+        if policy == "strict" and require_confirmation:
+            raise ConfigError(f"{path}.require_confirmation must be empty under strict policy.")
 
         url = server["url"]
         try:
@@ -104,6 +124,9 @@ def parse_mcp_servers(
             "transport": transport,
             "headers": headers.copy(),
             "max_tools": max_tools,
+            "policy": policy,
+            "pre_confirmed": pre_confirmed.copy(),
+            "require_confirmation": require_confirmation.copy(),
             "filter": {field: names.copy() for field, names in tool_filter.items()},
         }
 

@@ -35,6 +35,7 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
     )
     assert parsed["first"] == {
         **SERVER, "enabled": True, "transport": "streamable_http", "max_tools": 50, "filter": {},
+        "policy": "strict", "pre_confirmed": [], "require_confirmation": [],
     }
     assert parsed["second"]["headers"] == {}
 
@@ -54,6 +55,14 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
         ({"max_tools": 0}, "max_tools"),
         ({"filter": {"include": "one"}}, "filter"),
         ({"filter": {"exclude": [1]}}, "filter"),
+        ({"policy": "other"}, "policy"),
+        ({"policy": []}, "policy"),
+        ({"pre_confirmed": "echo"}, "pre_confirmed"),
+        ({"pre_confirmed": ["  "]}, "pre_confirmed"),
+        ({"require_confirmation": None}, "require_confirmation"),
+        ({"require_confirmation": [1]}, "require_confirmation"),
+        ({"policy": "trusted", "pre_confirmed": ["echo"]}, "pre_confirmed"),
+        ({"policy": "strict", "require_confirmation": ["echo"]}, "require_confirmation"),
     ],
 )
 def test_mcp_config_rejects_invalid_fields_without_connection_values(updates, field):
@@ -185,3 +194,18 @@ def test_executor_reports_failed_and_blocked_contexts():
     assert payload["blocked_contexts"][0]["context"] == "second"
     assert [call.args[0] for call in builder.add_context.call_args_list] == ["cat", "first", "second"]
     assert all(call.kwargs == {"model_requested": True} for call in builder.add_context.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("policy", "field"), [("strict", "pre_confirmed"), ("trusted", "require_confirmation")],
+)
+def test_mcp_confirmation_settings_preserve_exact_names_and_copy_lists(policy, field):
+    names = ["original.tool", "Other"]
+    config = {"mcp_servers": {
+        "first": {**SERVER, "policy": policy, field: names, "filter": {"include": []}},
+    }}
+    server = parse_mcp_servers(config, NATIVE_CONTEXTS)["first"]
+    assert server["policy"] == policy
+    assert server[field] == names
+    assert server[field] is not names
+    assert server["filter"] == {"include": []}
