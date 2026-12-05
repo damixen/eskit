@@ -129,6 +129,7 @@ class CompiledContext:
     _external_overview: dict[str, Any]
     _tools: tuple[ToolDefinition, ...]
     _bindings: dict[str, MCPToolBinding]
+    _mcp_definitions: dict[str, "Tool"]
     active_contexts: frozenset[str]
     available_contexts: frozenset[str]
 
@@ -148,6 +149,9 @@ class CompiledContext:
     @property
     def bindings(self) -> dict[str, MCPToolBinding]:
         return self._bindings.copy()
+
+    def mcp_definition(self, tool_name: str) -> "Tool | None":
+        return deepcopy(self._mcp_definitions.get(tool_name))
 
     @property
     def provider_tools(self) -> tuple[ToolDefinition, ...]:
@@ -238,6 +242,7 @@ class ContextToolBuilder:
             raise ContextPreparationError("reserved_namespace", "Native tools use the reserved MCP namespace.")
         overview = {}
         bindings: dict[str, MCPToolBinding] = {}
+        definitions: dict[str, "Tool"] = {}
         for loader in self._external_loaders:
             external = prepared.build_result if prepared is not None and owner is loader else loader.build()
             if not isinstance(external, ExternalContextBuildResult):
@@ -249,11 +254,14 @@ class ContextToolBuilder:
             overview.update(external.overview)
             tools.extend(external.tools)
             mcp_names = {tool.name for tool in external.tools if tool.name.startswith(MCP_TOOL_PREFIX)}
-            expected_bindings = {
-                f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}": MCPToolBinding(server_id, tool.name)
-                for server_id, definitions in external.original_tools.items()
-                for tool in definitions
-            }
+            expected_bindings = {}
+            for server_id, originals in external.original_tools.items():
+                for tool in originals:
+                    name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
+                    if name in definitions:
+                        raise ContextPreparationError("duplicate_tool", "Duplicate MCP tool name.")
+                    expected_bindings[name] = MCPToolBinding(server_id, tool.name)
+                    definitions[name] = tool
             if mcp_names != external.bindings.keys() or external.bindings != expected_bindings:
                 raise ContextPreparationError("invalid_bindings", "MCP definitions and bindings do not match.")
             if bindings.keys() & external.bindings.keys():
@@ -279,6 +287,7 @@ class ContextToolBuilder:
             deepcopy(overview),
             deepcopy(tuple(tools)),
             bindings,
+            deepcopy(definitions),
             active,
             available,
         )
