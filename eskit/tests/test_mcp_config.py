@@ -36,6 +36,7 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
     assert parsed["first"] == {
         **SERVER, "enabled": True, "transport": "streamable_http", "max_tools": 50, "filter": {},
         "policy": "strict", "pre_confirmed": [], "require_confirmation": [],
+        "max_result_bytes": 262144,
     }
     assert parsed["second"]["headers"] == {}
 
@@ -53,6 +54,9 @@ def test_mcp_config_defaults_and_literal_headers(monkeypatch):
         ({"headers": {"Authorization": 12}}, "headers"),
         ({"max_tools": True}, "max_tools"),
         ({"max_tools": 0}, "max_tools"),
+        ({"max_result_bytes": True}, "max_result_bytes"),
+        ({"max_result_bytes": 0}, "max_result_bytes"),
+        ({"max_result_bytes": "123"}, "max_result_bytes"),
         ({"filter": {"include": "one"}}, "filter"),
         ({"filter": {"exclude": [1]}}, "filter"),
         ({"policy": "other"}, "policy"),

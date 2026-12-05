@@ -440,10 +440,11 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
         assert ("mcp.session_ended" in types) == (mode == "interrupt")
 
 
-def test_real_sdk_paginates_through_official_transport(monkeypatch):
+def test_real_sdk_paginates_and_validates_output_through_official_transport(monkeypatch):
     import httpx2
 
     cursors = []
+    calls = []
 
     def respond(request):
         if request.method != "POST":
@@ -465,10 +466,18 @@ def test_real_sdk_paginates_through_official_transport(monkeypatch):
             cursors.append(cursor)
             response = {"result": {
                 "tools": [{"name": "first" if cursor is None else "second",
-                           "inputSchema": {"type": "object"}}],
+                           "inputSchema": {"type": "object"},
+                           "outputSchema": {"type": "object", "required": ["expected"]}}],
             }}
             if cursor is None:
                 response["result"]["nextCursor"] = "opaque"
+        elif method == "tools/call":
+            calls.append(payload["params"]["name"])
+            response = {"result": {
+                "content": [{"type": "text", "text": "fixture output"}],
+                "structuredContent": {"unexpected": True},
+                "isError": len(calls) == 2,
+            }}
         else:
             pytest.fail(f"Unexpected MCP method: {method}")
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], **response})
@@ -480,5 +489,11 @@ def test_real_sdk_paginates_through_official_transport(monkeypatch):
     with MCPClient("https://example.invalid") as client:
         first = client.list_tools(timeout=5)
         second = client.list_tools(cursor=first.next_cursor, timeout=5)
+        with pytest.raises(MCPClientError) as rejected:
+            client.call_tool("first", {})
+        assert rejected.value.reason == "request_failed"
+        assert "unexpected" not in str(rejected.value)
+        assert client.call_tool("first", {}).is_error
+    assert calls == ["first", "first"]
     assert [tool.name for tool in (*first.tools, *second.tools)] == ["first", "second"]
     assert cursors == [None, "opaque"]

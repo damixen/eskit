@@ -35,6 +35,9 @@ class MCPConfirmationConfig(TypedDict, total=False):
     require_confirmation: list[str]
 
 
+DEFAULT_MAX_RESULT_BYTES = 262144
+
+
 class MCPServerConfig(MCPConfirmationConfig):
     context: str
     description: str
@@ -43,6 +46,7 @@ class MCPServerConfig(MCPConfirmationConfig):
     transport: NotRequired[str]
     headers: NotRequired[dict[str, str]]
     max_tools: NotRequired[int]
+    max_result_bytes: NotRequired[int]
     filter: NotRequired[MCPToolFilter]
 
 

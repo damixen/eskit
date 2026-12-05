@@ -3,7 +3,7 @@ from urllib.parse import urlsplit
 from typing import TypeGuard
 
 from eskit.error import ConfigError
-from eskit.config.types import Config, MCPServerConfig
+from eskit.config.types import DEFAULT_MAX_RESULT_BYTES, Config, MCPServerConfig
 
 
 def get_view_configs(config, views):
@@ -80,6 +80,10 @@ def parse_mcp_servers(
         if type(max_tools) is not int or max_tools < 1:
             raise ConfigError(f"{path}.max_tools must be a positive integer.")
 
+        max_result_bytes = server.get("max_result_bytes", DEFAULT_MAX_RESULT_BYTES)
+        if type(max_result_bytes) is not int or max_result_bytes < 1:
+            raise ConfigError(f"{path}.max_result_bytes must be a positive integer.")
+
         tool_filter = server.get("filter", {})
         if not isinstance(tool_filter, dict) or tool_filter.keys() - {"include", "exclude"}:
             raise ConfigError(f"{path}.filter must contain only include and exclude lists.")
@@ -124,6 +128,7 @@ def parse_mcp_servers(
             "transport": transport,
             "headers": headers.copy(),
             "max_tools": max_tools,
+            "max_result_bytes": max_result_bytes,
             "policy": policy,
             "pre_confirmed": pre_confirmed.copy(),
             "require_confirmation": require_confirmation.copy(),
