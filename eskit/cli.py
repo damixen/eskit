@@ -1049,14 +1049,14 @@ def execute_command(
     options: AgentOptions,
 ):
 
-    from eskit.ai.context import ActivationStatus, MCP_TOOL_PREFIX
+    from eskit.ai.context import ActivationStatus
 
     parser = build_parser()
     command_ir = describe_parser(parser)
 
     if tool_call:
 
-        if tool_call.name.startswith(MCP_TOOL_PREFIX):
+        if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
             events.tool_call(tool_call.name, {})
             response = result_to_ai_response(Result.fail(
                 ResultCode.INVALID_ARGUMENT, "MCP tool execution is unavailable in this version."
@@ -1131,6 +1131,8 @@ def execute_command(
                 args = to_argparse(tool_call, command_ir["commands"], tools)
 
                 parsed_args = parser.parse_args(args)
+                if getattr(parsed_args, "command", None) == "mcp":
+                    raise ValueError("MCP CLI commands are unavailable to AI dispatch.")
                 eskit_ret = parsed_args.function(parsed_args)
 
                 from eskit.utils.config import project_security_context
@@ -1502,6 +1504,10 @@ def build_parser():
     viewer_command_parser.add_argument("--flat", action="store_true")
 
     sub = p.add_subparsers(dest="command")
+
+    from eskit.cli_mcp import add_mcp_commands
+
+    add_mcp_commands(sub, default_config=DEFAULT_CONFIG)
 
     # Init command
     init = sub.add_parser(

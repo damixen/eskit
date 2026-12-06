@@ -57,6 +57,8 @@ def describe_parser(parser):
 
         if isinstance(action, argparse._SubParsersAction):
             for name, subparser in action.choices.items():
+                if getattr(subparser, "_eskit_cli_only", False):
+                    continue
                 result["commands"][name] = describe_parser(subparser)
             continue
 

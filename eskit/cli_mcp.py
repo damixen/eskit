@@ -1,0 +1,236 @@
+"""Native operator commands for configured MCP servers."""
+
+from contextlib import contextmanager
+import json
+import logging
+import math
+import sys
+
+from eskit.exit_code import ExitCode
+
+
+def add_mcp_commands(subparsers, *, default_config: str) -> None:
+    group = subparsers.add_parser("mcp", help="Inspect or invoke configured MCP tools.")
+    group._eskit_cli_only = True
+    commands = group.add_subparsers(dest="mcp_command", required=True)
+    for command, help_text in (
+        ("list", "List servers from local configuration."),
+        ("status", "Check connectivity and protocol negotiation."),
+        ("tools", "Discover eligible tools."),
+        ("show", "Show a selected tool's registered contract."),
+        ("call", "Validate, confirm and invoke a selected tool."),
+    ):
+        parser = commands.add_parser(command, help=help_text, description=help_text)
+        parser.set_defaults(function=cmd_mcp)
+        parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
+        parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
+        if command != "list":
+            parser.add_argument("server", help="Configured server ID.")
+        if command in ("show", "call"):
+            parser.add_argument("tool", help="Exact original remote tool name.")
+        if command == "call":
+            parser.add_argument(
+                "--args", required=True,
+                help="JSON argument object. Shell history and process listings can expose values.",
+            )
+
+
+def _arguments(source: str) -> dict:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def finite(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite number")
+        return result
+
+    value = json.loads(source, object_pairs_hook=pairs, parse_float=finite, parse_constant=finite)
+    if not isinstance(value, dict):
+        raise ValueError("expected object")
+    json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return value
+
+
+def _registered(manager, server_id, server):
+    from eskit.ai.context import ContextToolBuilder, NativeContextLoader
+    from eskit.ai.mcp_context import MCPContextLoader
+
+    loader = MCPContextLoader({server_id: server}, manager)
+    builder = ContextToolBuilder(NativeContextLoader({"commands": {}}), [loader])
+    activation = builder.add_context(server["context"])
+    return builder.get_context(), activation
+
+
+def _tool_contract(definition):
+    return {
+        "name": definition.name,
+        "description": definition.description,
+        "input_schema": definition.input_schema,
+        "output_schema": definition.output_schema,
+        "annotations": (
+            definition.annotations.model_dump(by_alias=True, exclude_none=True)
+            if definition.annotations is not None else None
+        ),
+    }
+
+
+def _call_outcome(invocation):
+    from eskit.ai.mcp_execution import MCPExecutionStatus
+    from eskit.ai.processing import ProcessingStatus
+
+    execution = invocation.execution
+    processing = invocation.processing
+    accepted = processing is not None and processing.status is ProcessingStatus.ACCEPTED
+    if execution.status is MCPExecutionStatus.CANCELED:
+        exit_code = ExitCode.CANCELED
+    elif execution.status is MCPExecutionStatus.SUCCESS and accepted:
+        exit_code = ExitCode.SUCCESS
+    else:
+        exit_code = ExitCode.FAILURE
+    diagnostic = execution.message
+    if processing and not accepted:
+        diagnostic = processing.message or diagnostic
+    if execution.status is MCPExecutionStatus.REMOTE_ERROR and not diagnostic:
+        diagnostic = "The MCP tool reported an error."
+    return exit_code, {
+        "execution": {
+            "status": execution.status.value,
+            "server_id": execution.server_id,
+            "tool_name": execution.remote_tool_name,
+            "reason": execution.reason,
+            "message": execution.message,
+            "invocation_attempts": execution.invocation_attempts,
+            "permitted_requests": execution.permitted_requests,
+            "cleanup_reason": execution.cleanup_reason,
+        },
+        "processing": {
+            "status": processing.status.value, "reason": processing.reason,
+            "message": processing.message, "result": processing.data if accepted else None,
+        } if processing is not None else None,
+    }, diagnostic
+
+
+def _run_remote(args, servers, manager, submitted):
+    from eskit.ai.context import ActivationStatus
+
+    if args.mcp_command == "status":
+        client = manager.connect(args.server)
+        return ExitCode.SUCCESS, {"data": {
+            "server": args.server, "connected": True, "protocol_version": client.protocol_version,
+        }}, None
+
+    snapshot, activation = _registered(manager, args.server, servers[args.server])
+    if activation.status is not ActivationStatus.LOADED:
+        return _failure(activation.reason or "discovery_failed", activation.message or "MCP discovery failed.")
+
+    names = {
+        binding.remote_tool_name: generated
+        for generated, binding in snapshot.bindings.items() if binding.server_id == args.server
+    }
+    if args.mcp_command == "tools":
+        return ExitCode.SUCCESS, {"data": [
+            {"name": name, "description": snapshot.mcp_definition(generated).description}
+            for name, generated in names.items()
+        ]}, None
+
+    generated = names.get(args.tool)
+    if generated is None:
+        return _failure("tool_not_registered", "The requested MCP tool is not in the selected catalog.")
+    if args.mcp_command == "show":
+        return ExitCode.SUCCESS, {"data": _tool_contract(snapshot.mcp_definition(generated))}, None
+
+    from eskit.ai.mcp_confirmation import confirm_mcp_invocation
+    from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
+
+    invocation = execute_and_process_mcp_tool(
+        snapshot, servers, manager, generated, submitted,
+        confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
+    )
+    return _call_outcome(invocation)
+
+
+def _failure(reason: str, message: str):
+    return ExitCode.FAILURE, {"reason": reason, "message": message}, message
+
+
+@contextmanager
+def _suppress_sdk_details():
+    # SDK diagnostics can contain malformed remote payloads. The CLI exposes
+    # only its own classified errors and does not enable SDK debug output.
+    loggers = [logging.getLogger(name) for name in ("mcp", "httpx2", "httpcore")]
+    levels = [logger.level for logger in loggers]
+    try:
+        for logger in loggers:
+            logger.setLevel(logging.CRITICAL + 1)
+        yield
+    finally:
+        for logger, level in zip(loggers, levels):
+            logger.setLevel(level)
+
+
+def _run(args):
+    from eskit.ai.context import NATIVE_CONTEXTS
+    from eskit.clients.mcp_client import MCPClientError
+    from eskit.clients.mcp_client_manager import MCPClientManager
+    from eskit.error import ConfigError
+    from eskit.utils.config import load_config, parse_mcp_servers
+
+    submitted = None
+    if args.mcp_command == "call":
+        try:
+            submitted = _arguments(args.args)
+        except (ValueError, UnicodeError, RecursionError):
+            return _failure("invalid_arguments_json", "Supply a JSON object with unique keys and finite values.")
+
+    try:
+        config = load_config(args.config)
+        if not isinstance(config, dict):
+            return _failure("invalid_config", "ESKit configuration must be a JSON object.")
+        servers = parse_mcp_servers(config, NATIVE_CONTEXTS)
+    except ConfigError as error:
+        return _failure("invalid_config", str(error))
+    except (OSError, ValueError):
+        return _failure("invalid_config", "ESKit configuration could not be read as JSON.")
+
+    if args.mcp_command == "list":
+        return ExitCode.SUCCESS, {"data": [
+            {"server": server_id, "enabled": server["enabled"]}
+            for server_id, server in servers.items()
+        ]}, None
+    if args.server not in servers:
+        return _failure("unknown_server", "The requested MCP server is not configured.")
+    if not servers[args.server]["enabled"]:
+        return _failure("disabled_server", "The requested MCP server is disabled.")
+
+    result = None
+    try:
+        with _suppress_sdk_details(), MCPClientManager(servers) as manager:
+            result = _run_remote(args, servers, manager, submitted)
+    except MCPClientError as error:
+        if result is None:
+            return _failure(error.reason, str(error))
+        _, payload, diagnostic = result
+        cleanup = "MCP session cleanup failed."
+        return ExitCode.FAILURE, {**payload, "cleanup_reason": "client_cleanup_failed"}, (
+            f"{diagnostic} {cleanup}" if diagnostic else cleanup
+        )
+    return result
+
+
+def cmd_mcp(args) -> ExitCode:
+    from eskit.render.mcp import render_cli_outcome
+
+    code, payload, diagnostic = _run(args)
+    status = {ExitCode.SUCCESS: "success", ExitCode.FAILURE: "failure", ExitCode.CANCELED: "canceled"}[code]
+    full_payload = {"status": status, **payload}
+    render_cli_outcome(
+        status, full_payload,
+        as_json=args.json, diagnostic=diagnostic,
+    )
+    return code

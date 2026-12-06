@@ -95,6 +95,12 @@ class MCPClient:
     def is_connected(self) -> bool:
         return self._client is not None
 
+    @property
+    def protocol_version(self) -> str:
+        if self._client is None:
+            raise MCPClientError("MCP client is not connected.")
+        return self._client.protocol_version
+
     @asynccontextmanager
     async def _session(self, handshake_status: list[int]):
         negotiating = True
