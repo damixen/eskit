@@ -11,7 +11,7 @@ from eskit.ai.external_result import ExternalResourceLink, ExternalText
 from eskit.ai.mcp_context import MCPContextLoader
 from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
 from eskit.ai.mcp_result import process_mcp_execution_result
-from eskit.ai.processing import ProcessingStatus
+from eskit.processing import ProcessingStatus
 from eskit.utils.config import parse_mcp_servers
 
 

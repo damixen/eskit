@@ -22,12 +22,30 @@ class ProcessingStatus(StrEnum):
     FAILED = "failed"
 
 
+class TransformationOperation(StrEnum):
+    REDACT = "redact"
+    OMIT = "omit"
+    TRUNCATE = "truncate"
+
+
+class TransformationReason(StrEnum):
+    PRIVACY = "privacy"
+    SIZE_LIMIT = "size_limit"
+
+
+@dataclass(frozen=True, slots=True)
+class TransformationRecord:
+    operation: TransformationOperation
+    reason: TransformationReason
+
+
 @dataclass(frozen=True)
 class PassResult(Generic[T]):
     action: PassAction
     replacement: T | None = None
     reason: str | None = None
     message: str | None = None
+    records: tuple[TransformationRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +54,7 @@ class ProcessingResult(Generic[T]):
     reason: str | None = None
     message: str | None = None
     data: T | None = None
+    records: tuple[TransformationRecord, ...] = ()
 
 
 class ProcessingPass(Protocol[T]):
@@ -45,10 +64,26 @@ class ProcessingPass(Protocol[T]):
 def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingResult[T]:
     try:
         current = deepcopy(data)
+        records: list[TransformationRecord] = []
         for processing_pass in passes:
             result = processing_pass.process(deepcopy(current))
             if not isinstance(result, PassResult):
                 break
+            if (
+                type(result.records) is not tuple
+                or (result.records and result.action is not PassAction.MODIFY)
+                or any(
+                    type(record) is not TransformationRecord
+                    or type(record.operation) is not TransformationOperation
+                    or type(record.reason) is not TransformationReason
+                    for record in result.records
+                )
+            ):
+                return ProcessingResult(
+                    ProcessingStatus.FAILED,
+                    "invalid_transformation_records",
+                    "A processing pass returned invalid transformation records.",
+                )
             if result.action is PassAction.PASS and result.replacement is None:
                 continue
             if (
@@ -56,6 +91,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
                 and type(result.replacement) is type(current)
             ):
                 current = deepcopy(result.replacement)
+                records.extend(TransformationRecord(record.operation, record.reason) for record in result.records)
                 continue
             if (
                 result.action is PassAction.BLOCK and result.replacement is None
@@ -65,7 +101,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
                 return ProcessingResult(ProcessingStatus.BLOCKED, result.reason, result.message)
             break
         else:
-            return ProcessingResult(ProcessingStatus.ACCEPTED, data=current)
+            return ProcessingResult(ProcessingStatus.ACCEPTED, data=current, records=tuple(records))
     except Exception:
         return ProcessingResult(
             ProcessingStatus.FAILED, "processing_failure", "External result processing failed.",

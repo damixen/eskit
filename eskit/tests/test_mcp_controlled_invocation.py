@@ -13,7 +13,7 @@ from eskit.ai.context import ActivationStatus, ContextToolBuilder, NativeContext
 from eskit.ai.mcp_context import MCPContextLoader
 from eskit.ai.mcp_execution import MCPExecutionStatus as Status, execute_mcp_tool
 from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
-from eskit.ai.processing import ProcessingStatus
+from eskit.processing import ProcessingStatus
 from eskit.clients import mcp_client, mcp_client_manager
 from eskit.clients.mcp_client import MCPClient, MCPClientError
 from eskit.clients.mcp_client_manager import MCPClientManager

@@ -20,7 +20,7 @@ from eskit.ai.external_result import (
     ExternalToolResult,
 )
 from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
-from eskit.ai.processing import (
+from eskit.processing import (
     PassAction,
     PassResult,
     ProcessingResult,

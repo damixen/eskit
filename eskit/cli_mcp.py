@@ -86,7 +86,7 @@ def _tool_contract(definition):
 
 def _call_outcome(invocation):
     from eskit.ai.mcp_execution import MCPExecutionStatus
-    from eskit.ai.processing import ProcessingStatus
+    from eskit.processing import ProcessingStatus
 
     execution = invocation.execution
     processing = invocation.processing

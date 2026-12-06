@@ -339,7 +339,7 @@ def test_trusted_read_only_tool_bypasses_interactive_confirmation(tmp_path, caps
 
 
 def test_failed_processing_has_no_raw_fallback(tmp_path, capsys, monkeypatch):
-    from eskit.ai.processing import ProcessingResult, ProcessingStatus
+    from eskit.processing import ProcessingResult, ProcessingStatus
 
     monkeypatch.setattr(
         "eskit.ai.mcp_invocation.process_mcp_execution_result",
