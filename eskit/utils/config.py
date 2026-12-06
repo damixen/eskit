@@ -2,6 +2,7 @@ import json
 from urllib.parse import urlsplit
 from typing import TypeGuard
 
+from eskit.data_policy import PolicyRegistry, PolicyResolutionError, PolicyResolutionReason, SourceKind, SourceRef
 from eskit.error import ConfigError
 from eskit.config.types import DEFAULT_MAX_RESULT_BYTES, Config, MCPServerConfig
 
@@ -26,9 +27,60 @@ def get_reindex_mapping(config, name):
     return None
 
 
-def load_config(path) -> Config:
+def _data_policy_name(entry, location: str, registry: PolicyRegistry) -> str | None:
+    if "data_policy" not in entry:
+        return None
+    try:
+        return registry.lookup(entry["data_policy"]).name
+    except PolicyResolutionError as error:
+        problem = (
+            "must be a nonempty string" if error.reason is PolicyResolutionReason.INVALID_POLICY
+            else "must name a registered data policy"
+        )
+        raise ConfigError(f"{location}.data_policy {problem}.") from None
+
+
+def data_policy_selections(config: Config, registry: PolicyRegistry) -> dict[SourceRef, str]:
+    """Validate source identities and collect explicit selections, including disabled servers."""
+    if not isinstance(config, dict):
+        raise ConfigError("ESKit configuration must be a JSON object.")
+    hosts = config.get("hosts", [])
+    if not isinstance(hosts, list):
+        raise ConfigError("hosts must be an array.")
+    selections = {}
+    names = set()
+    for index, host in enumerate(hosts):
+        path = f"hosts[{index}]"
+        if not isinstance(host, dict):
+            raise ConfigError(f"{path} must be an object.")
+        name = host.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"{path}.name must be a nonempty string.")
+        if name in names:
+            raise ConfigError(f"{path}.name duplicates another host.")
+        names.add(name)
+        if (policy := _data_policy_name(host, path, registry)) is not None:
+            selections[SourceRef(SourceKind.HOST, name)] = policy
+
+    servers = config.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ConfigError("mcp_servers must be an object.")
+    for index, (name, server) in enumerate(servers.items(), start=1):
+        path = f"mcp_servers entry {index}"
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("mcp_servers keys must be nonempty strings.")
+        if not isinstance(server, dict):
+            raise ConfigError(f"{path} must be an object.")
+        if (policy := _data_policy_name(server, path, registry)) is not None:
+            selections[SourceRef(SourceKind.MCP_SERVER, name)] = policy
+    return selections
+
+
+def load_config(path, *, policy_registry: PolicyRegistry | None = None) -> Config:
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        config = json.load(f)
+    data_policy_selections(config, policy_registry if policy_registry is not None else PolicyRegistry())
+    return config
 
 
 def is_tool_name_list(value: object) -> TypeGuard[list[str]]:
@@ -38,7 +90,7 @@ def is_tool_name_list(value: object) -> TypeGuard[list[str]]:
 
 
 def parse_mcp_servers(
-    config: Config, native_contexts: frozenset[str]
+    config: Config, native_contexts: frozenset[str], *, policy_registry: PolicyRegistry | None = None,
 ) -> dict[str, MCPServerConfig]:
     servers = config.get("mcp_servers", {})
     if not isinstance(servers, dict):
@@ -46,7 +98,8 @@ def parse_mcp_servers(
 
     parsed: dict[str, MCPServerConfig] = {}
     contexts = set(native_contexts)
-    for server_id, server in servers.items():
+    registry = policy_registry if policy_registry is not None else PolicyRegistry()
+    for index, (server_id, server) in enumerate(servers.items(), start=1):
         if not isinstance(server_id, str) or not server_id.strip():
             raise ConfigError("mcp_servers keys must be nonempty strings.")
         path = f"mcp_servers[{server_id!r}]"
@@ -120,6 +173,7 @@ def parse_mcp_servers(
         if not valid_endpoint:
             raise ConfigError(f"{path}.url must be a valid HTTP(S) endpoint.")
 
+        data_policy = _data_policy_name(server, f"mcp_servers entry {index}", registry)
         parsed[server_id] = {
             "context": context,
             "description": server["description"],
@@ -135,6 +189,8 @@ def parse_mcp_servers(
             "filter": {field: names.copy() for field, names in tool_filter.items()},
         }
 
+        if data_policy is not None:
+            parsed[server_id]["data_policy"] = data_policy
     return parsed
 
 

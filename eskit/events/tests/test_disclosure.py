@@ -402,8 +402,8 @@ def test_actual_native_host_provenance_survives_projection_and_serialization(tmp
     bus.subscribe(AICLIListener(verbose=True, disclosure=disclosure))
     bus.subscribe(AITracer(bus.flow_id, trace, disclosure=disclosure))
     bus.subscribe(originals.append)
-    parsed = SimpleNamespace(kind="index", function=cmd_cat2)
-    monkeypatch.setattr("eskit.cli.build_parser", lambda: SimpleNamespace(parse_args=lambda _: parsed))
+    parsed = SimpleNamespace(kind="index", function=cmd_cat2, host=HOST.source_id)
+    monkeypatch.setattr("eskit.cli.build_parser", lambda **_: SimpleNamespace(parse_args=lambda _: parsed))
     monkeypatch.setattr("eskit.cli.describe_parser", lambda _: {"commands": {}})
     monkeypatch.setattr("eskit.ai.tool.to_argparse", lambda *args: ["cat", "index"])
     monkeypatch.setattr("eskit.cli.load_command_context", lambda _: CommandContext(
@@ -417,6 +417,7 @@ def test_actual_native_host_provenance_survives_projection_and_serialization(tmp
         ToolCall("call", "cat", {"host": "untrusted-hint", "kind": "index"}),
         [], EventEmitter(bus), None,
         {"tool_call_projections": {"cat-index": [("index",)]}}, disclosure=disclosure,
+        session_config={"hosts": [{"name": HOST.source_id}]},
     )
     get_metadata.assert_called_once_with(HOST.source_id, "index")
     assert CANARY in reply  # Provider admission is separate from event disclosure.

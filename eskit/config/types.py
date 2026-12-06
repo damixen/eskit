@@ -7,6 +7,7 @@ class HostConfig(TypedDict):
     ssh: dict
     elastic: dict
     push_protected: bool
+    data_policy: NotRequired[str]
 
 
 class ReindexConfig(TypedDict):
@@ -48,6 +49,7 @@ class MCPServerConfig(MCPConfirmationConfig):
     max_tools: NotRequired[int]
     max_result_bytes: NotRequired[int]
     filter: NotRequired[MCPToolFilter]
+    data_policy: NotRequired[str]
 
 
 Config = TypedDict(

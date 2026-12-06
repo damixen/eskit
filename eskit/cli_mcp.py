@@ -7,12 +7,12 @@ import logging
 import math
 import sys
 
+from eskit.command.builder import set_cli_only
 from eskit.exit_code import ExitCode
 
 
 def add_mcp_commands(subparsers, *, default_config: str) -> None:
-    group = subparsers.add_parser("mcp", help="Inspect or invoke configured MCP tools.")
-    group._eskit_cli_only = True
+    group = set_cli_only(subparsers.add_parser("mcp", help="Inspect or invoke configured MCP tools."))
     commands = group.add_subparsers(dest="mcp_command", required=True)
     for command, help_text in (
         ("list", "List servers from local configuration."),
@@ -127,7 +127,7 @@ def _call_outcome(invocation):
     }, diagnostic
 
 
-def _run_remote(args, servers, manager, submitted):
+def _run_remote(args, servers, manager, submitted, *, policy_registry, selections):
     from eskit.ai.context import ActivationStatus
 
     if args.mcp_command == "status":
@@ -162,6 +162,7 @@ def _run_remote(args, servers, manager, submitted):
     invocation = execute_and_process_mcp_tool(
         snapshot, servers, manager, generated, submitted,
         confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
+        disclosure_registry=policy_registry, disclosure_selections=selections,
     )
     if args.mcp_debug and invocation.execution.diagnostic is not None:
         from eskit.render.mcp import render_response_diagnostic
@@ -189,12 +190,13 @@ def _suppress_sdk_details():
             logger.setLevel(level)
 
 
-def _run(args):
+def _run(args, *, policy_registry=None):
     from eskit.ai.context import NATIVE_CONTEXTS
     from eskit.clients.mcp_client import MCPClientError
     from eskit.clients.mcp_client_manager import MCPClientManager
+    from eskit.data_policy import PolicyRegistry
     from eskit.error import ConfigError
-    from eskit.utils.config import load_config, parse_mcp_servers
+    from eskit.utils.config import data_policy_selections, load_config, parse_mcp_servers
 
     submitted = None
     if args.mcp_command == "call":
@@ -204,10 +206,10 @@ def _run(args):
             return _failure("invalid_arguments_json", "Supply a JSON object with unique keys and finite values.")
 
     try:
-        config = load_config(args.config)
-        if not isinstance(config, dict):
-            return _failure("invalid_config", "ESKit configuration must be a JSON object.")
-        servers = parse_mcp_servers(config, NATIVE_CONTEXTS)
+        registry = policy_registry if policy_registry is not None else PolicyRegistry()
+        config = load_config(args.config, policy_registry=registry)
+        servers = parse_mcp_servers(config, NATIVE_CONTEXTS, policy_registry=registry)
+        selections = data_policy_selections(config, registry)
     except ConfigError as error:
         return _failure("invalid_config", str(error))
     except (OSError, ValueError):
@@ -226,7 +228,7 @@ def _run(args):
     result = None
     try:
         with _suppress_sdk_details(), MCPClientManager(servers) as manager:
-            result = _run_remote(args, servers, manager, submitted)
+            result = _run_remote(args, servers, manager, submitted, policy_registry=registry, selections=selections)
     except MCPClientError as error:
         if result is None:
             return _failure(error.reason, str(error))
@@ -238,10 +240,10 @@ def _run(args):
     return result
 
 
-def cmd_mcp(args) -> ExitCode:
+def cmd_mcp(args, *, policy_registry=None) -> ExitCode:
     from eskit.render.mcp import render_cli_outcome
 
-    code, payload, diagnostic = _run(args)
+    code, payload, diagnostic = _run(args, policy_registry=policy_registry)
     status = {ExitCode.SUCCESS: "success", ExitCode.FAILURE: "failure", ExitCode.CANCELED: "canceled"}[code]
     full_payload = {"status": status, **payload}
     render_cli_outcome(

@@ -159,6 +159,16 @@ eskit ai "show me the latest snapshots" \
   --model claude-haiku-4-5-20251001
 ```
 
+### Data disclosure policy
+
+Choose the AI session's configuration with `eskit ai --config`. Native tools inherit that validated configuration for the session and can select hosts within it.
+
+Set an optional `data_policy` on a host entry or an `mcp_servers` entry in your JSON configuration. The built-in policy is `passthrough`. Omission has the same behavior. Policy names must be registered in ESKit code. MCP's `policy` field still controls execution confirmation independently.
+
+Data policies apply at the MCP CLI tool-result boundary and the built-in AI console transcript and trace boundaries. A registered policy may support only some destinations. An unsupported destination withholds the payload. Native standalone command output, provider requests, logs, and exports are outside this coverage.
+
+Explicit selections on disabled MCP servers are validated and included when resolving unknown event provenance. A restrictive selection can withhold an unattributed event even when its server is disabled. Disabled servers remain unavailable for connections.
+
 ### Dynamic Command Contexts
 
 ESKit AI uses dynamic command contexts to control which ESKit capabilities are provided to the model.

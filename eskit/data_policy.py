@@ -31,7 +31,7 @@ class SourceRef:
             if type(self.source_id) is not str or not self.source_id.strip():
                 raise ValueError("A host or MCP disclosure source requires an ID.")
         elif self.source_id is not None:
-            raise ValueError("Independent and unknown disclosure sources cannot have an ID.")
+            raise ValueError("This disclosure source kind cannot have an ID.")
 
 
 class DisclosureDestination(StrEnum):
@@ -96,6 +96,15 @@ class PolicyRegistry(Generic[T]):
                 raise ValueError("A registered data policy must declare valid destinations.")
             self._profiles[profile.name] = profile
 
+    def lookup(self, name: object) -> PolicyProfile[T]:
+        """Validate a configured name independently of any destination."""
+        if type(name) is not str or not name.strip():
+            raise PolicyResolutionError(PolicyResolutionReason.INVALID_POLICY)
+        profile = self._profiles.get(name)
+        if profile is None:
+            raise PolicyResolutionError(PolicyResolutionReason.UNKNOWN_POLICY)
+        return profile
+
     def resolve(
         self,
         context: DisclosureContext,
@@ -124,12 +133,7 @@ class PolicyRegistry(Generic[T]):
     def _resolve_source(self, source, destination, selections) -> PolicyProfile[T]:
         if source.kind is SourceKind.INDEPENDENT:
             return self._passthrough
-        name = selections.get(source, PASSTHROUGH)
-        if type(name) is not str or not name.strip():
-            raise PolicyResolutionError(PolicyResolutionReason.INVALID_POLICY)
-        profile = self._profiles.get(name)
-        if profile is None:
-            raise PolicyResolutionError(PolicyResolutionReason.UNKNOWN_POLICY)
+        profile = self.lookup(selections.get(source, PASSTHROUGH))
         if destination not in profile.destinations:
             raise PolicyResolutionError(PolicyResolutionReason.UNSUPPORTED_DESTINATION)
         return profile

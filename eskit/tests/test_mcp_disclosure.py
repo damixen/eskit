@@ -1,5 +1,4 @@
 from dataclasses import asdict, replace
-from functools import partial
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -183,9 +182,15 @@ def omit_and_truncate(data):
 
 def inject_cli_policy(monkeypatch, *handlers):
     registry, selections = policy(ID, *handlers)
+
+    def invoke(*args, **kwargs):
+        return execute_and_process_mcp_tool(
+            *args, **{**kwargs, "disclosure_registry": registry, "disclosure_selections": selections},
+        )
+
     monkeypatch.setattr(
         "eskit.ai.mcp_invocation.execute_and_process_mcp_tool",
-        partial(execute_and_process_mcp_tool, disclosure_registry=registry, disclosure_selections=selections),
+        invoke,
     )
 
 

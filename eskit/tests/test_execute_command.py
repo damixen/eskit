@@ -118,6 +118,7 @@ def test_execute_command_success():
             events,
             context_builder,
             options={"tool_call_projections": {}},
+            session_config={},
         )
 
     fake_parser.parse_args.assert_called_once_with(

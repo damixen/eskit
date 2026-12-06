@@ -1,6 +1,11 @@
 import argparse
 
 
+def set_cli_only(target):
+    target._eskit_cli_only = True
+    return target
+
+
 def serialize_default(value):
     if callable(value):
         return value.__name__
@@ -52,7 +57,7 @@ def describe_parser(parser):
     }
 
     for action in parser._actions:
-        if isinstance(action, argparse._HelpAction):
+        if isinstance(action, argparse._HelpAction) or getattr(action, "_eskit_cli_only", False):
             continue
 
         if isinstance(action, argparse._SubParsersAction):

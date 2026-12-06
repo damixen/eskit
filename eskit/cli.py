@@ -9,6 +9,7 @@ from typing import Any
 from pathlib import Path
 from venv import logger
 from dataclasses import dataclass
+from copy import deepcopy
 from functools import partial
 from eskit.core.host import get_current_host_name
 from eskit.version import __version__, get_git_info
@@ -18,13 +19,13 @@ from eskit.result import ResultCode, Result, result_to_ai_response
 from eskit.resource_type import ResourceType
 from eskit.utils.paths import CACHE_ROOT, ensure_root, root_dir, DEMO_DIR
 from eskit.version import __cache_format_version__
-from eskit.utils.config import load_config, parse_mcp_servers
+from eskit.utils.config import data_policy_selections, load_config, parse_mcp_servers
 from eskit.config.types import Config
-from eskit.error import ESKitError, ConfigNotFoundError, CurrentHostNotFoundError
+from eskit.error import ConfigError, ESKitError, ConfigNotFoundError, CurrentHostNotFoundError
 from eskit.cache.store import check_cache_version
-from eskit.command.builder import describe_parser
+from eskit.command.builder import describe_parser, set_cli_only
 from eskit.utils.input import confirm_delete
-from eskit.data_policy import SourceKind, SourceRef
+from eskit.data_policy import PolicyRegistry, SourceKind, SourceRef
 from eskit.events.bus import EventBus
 from eskit.events.disclosure import EventDisclosure, INDEPENDENT_SOURCES
 from eskit.events.ai_cli_listener import AICLIListener
@@ -94,7 +95,12 @@ def check_host_name(host):
     return
 
 
-def load_command_context(args, skip_get_current_host=False) -> CommandContext:
+def _validate_session_host(config: Config, host: str) -> None:
+    if not any(entry["name"] == host for entry in config.get("hosts", [])):
+        raise ConfigError("The requested host is not configured for this AI session.")
+
+
+def load_command_context(args, skip_get_current_host=False, *, policy_registry=None) -> CommandContext:
 
     config: Config = {
         "hosts": [],
@@ -102,11 +108,14 @@ def load_command_context(args, skip_get_current_host=False) -> CommandContext:
         "reindex-configs": [],
         "ai": dict,
     }
+    session_config = getattr(args, "_ai_session_config", None)
     config_path = getattr(args, "config", None)
 
-    if config_path:
+    if session_config is not None:
+        config = session_config
+    elif config_path:
         try:
-            config = load_config(config_path)
+            config = load_config(config_path, policy_registry=policy_registry)
         except FileNotFoundError as e:
             raise ConfigNotFoundError(args.config) from e
 
@@ -117,6 +126,8 @@ def load_command_context(args, skip_get_current_host=False) -> CommandContext:
                 host = get_current_host()
             except FileNotFoundError as e:
                 raise CurrentHostNotFoundError(str(CACHE_ROOT / CURRENT_HOST)) from e
+        if session_config is not None:
+            _validate_session_host(config, host)
 
     output_format = "table"
     projection_supported = False
@@ -1057,14 +1068,23 @@ def execute_command(
     options: AgentOptions,
     *,
     disclosure: EventDisclosure | None = None,
+    session_config: Config | None = None,
 ):
 
     from eskit.ai.context import ActivationStatus
 
-    parser = build_parser()
-    command_ir = describe_parser(parser)
-
     if tool_call:
+        if any(
+            name == "config" or name.startswith("-c")
+            or (name.startswith("--c") and "--config".startswith(name.partition("=")[0]))
+            for name in tool_call.arguments
+        ):
+            events.tool_call(tool_call.name, {})
+            response = result_to_ai_response(Result.fail(
+                ResultCode.INVALID_ARGUMENT, "Configuration is controlled by the AI session.",
+            ))
+            events.tool_result(tool_call.name, response)
+            return response
 
         if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
             events.tool_call(tool_call.name, {})
@@ -1074,7 +1094,8 @@ def execute_command(
             events.tool_result(tool_call.name, response)
             return response
 
-        events.tool_call(tool_call.name, tool_call.arguments)
+        if tool_call.name in {"ask_user", "wait_tool", "add_context"}:
+            events.tool_call(tool_call.name, tool_call.arguments)
         ai_ret = None
         sources = ()
         if tool_call.name == "ask_user":
@@ -1140,35 +1161,46 @@ def execute_command(
         else:
             from eskit.ai.tool import to_argparse
 
-            events.function_call_started(tool_call.name, "eskit", tool_call.arguments)
-
             try:
+                parser = build_parser(ai_dispatch=True)
+                command_ir = describe_parser(parser)
                 args = to_argparse(tool_call, command_ir["commands"], tools)
 
+                if session_config is None:
+                    raise ValueError("Native AI dispatch requires an initialized session configuration.")
                 parsed_args = parser.parse_args(args)
                 if getattr(parsed_args, "command", None) == "mcp":
                     raise ValueError("MCP CLI commands are unavailable to AI dispatch.")
-                eskit_ret = parsed_args.function(parsed_args)
-                # These handlers read only the host in the context they used.
-                # Other handlers may have no context or more than one source.
-                if (
-                    parsed_args.function in (cmd_cat2, cmd_show_index, cmd_repo_show2)
-                    and eskit_ret.command_context
-                    and eskit_ret.command_context.host
-                ):
-                    sources = (SourceRef(SourceKind.HOST, eskit_ret.command_context.host),)
+                host = getattr(parsed_args, "host", None)
+                if host is not None:
+                    _validate_session_host(session_config, host)
+                parsed_args._ai_session_config = deepcopy(session_config)
+            except (ConfigError, ValueError) as error:
+                parsed_args = None
+                eskit_ret = Result.fail(ResultCode.INVALID_ARGUMENT, str(error))
 
-                from eskit.utils.config import project_security_context
+            arguments = tool_call.arguments if parsed_args is not None else {}
+            events.tool_call(tool_call.name, arguments)
+            events.function_call_started(tool_call.name, "eskit", arguments)
+            if parsed_args is not None:
+                try:
+                    eskit_ret = parsed_args.function(parsed_args)
+                    # These handlers read only the host in the context they used.
+                    if (
+                        parsed_args.function in (cmd_cat2, cmd_show_index, cmd_repo_show2)
+                        and eskit_ret.command_context
+                        and eskit_ret.command_context.host
+                    ):
+                        sources = (SourceRef(SourceKind.HOST, eskit_ret.command_context.host),)
 
-                if eskit_ret.command_context and eskit_ret.command_context.config:
-                    eskit_ret.command_context.config = project_security_context(
-                        eskit_ret.command_context.config, eskit_ret.command_context.host
-                    )
-            except ValueError as e:
-                eskit_ret = Result.fail(
-                    code=ResultCode.INVALID_ARGUMENT,
-                    message=str(e),
-                )
+                    from eskit.utils.config import project_security_context
+
+                    if eskit_ret.command_context and eskit_ret.command_context.config:
+                        eskit_ret.command_context.config = project_security_context(
+                            eskit_ret.command_context.config, eskit_ret.command_context.host
+                        )
+                except ValueError as error:
+                    eskit_ret = Result.fail(ResultCode.INVALID_ARGUMENT, str(error))
 
             output_mode = tool_call.output_mode
             if eskit_ret.command_context:
@@ -1230,15 +1262,17 @@ def resolve_tool_call_projections(args, views):
     return projections
 
 
-def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None):
+def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_registry: PolicyRegistry | None = None):
     from contextlib import nullcontext
 
     from eskit.ai.context import ActivationStatus, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
-    from eskit.error import ConfigError
-
+    policies = policy_registry if policy_registry is not None else PolicyRegistry()
     try:
-        app_context = load_command_context(args)
-        mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS)
+        app_context = load_command_context(args, policy_registry=policies)
+        mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS, policy_registry=policies)
+        selections = data_policy_selections(app_context.config, policies)
+        if selections and event_disclosure is not None:
+            raise ConfigError("Configured data policies cannot be combined with an injected event disclosure.")
         enabled = frozenset(server["context"] for server in mcp_servers.values() if server["enabled"])
         requested_mcp = set(getattr(args, "mcp_contexts", None) or ())
         invalid_mcp = requested_mcp - enabled
@@ -1251,7 +1285,9 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None):
 
     registry = EventRegistry()
     bus = EventBus()
-    disclosure = event_disclosure if event_disclosure is not None else EventDisclosure()
+    disclosure = event_disclosure if event_disclosure is not None else EventDisclosure(
+        registry=policies, selections=selections,
+    )
     bus.subscribe(AICLIListener(verbose=args.verbose, registry=registry, disclosure=disclosure))
     if args.trace:
         bus.subscribe(AITracer(
@@ -1380,7 +1416,7 @@ def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, di
         question=args.question,
         model=args.model,
         context_builder=builder,
-        executor=partial(execute_command, disclosure=disclosure),
+        executor=partial(execute_command, disclosure=disclosure, session_config=app_context.config),
         events=event_emitter,
         options=options,
     )
@@ -1467,8 +1503,18 @@ def set_metadata(parser, **metadata):
     return parser
 
 
-def build_parser():
-    p = argparse.ArgumentParser(
+class _AIDispatchParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise ValueError("Invalid arguments for native AI dispatch.")
+
+
+def build_parser(*, ai_dispatch=False):
+    parser_type = _AIDispatchParser if ai_dispatch else argparse.ArgumentParser
+    p = parser_type(
         prog="eskit",
         description="a light-weight Elasticsearch toolkit for managing repo, snapshots, and index.",
     )
@@ -1478,13 +1524,15 @@ def build_parser():
 
     # common parsers
     common_parser = argparse.ArgumentParser(add_help=False)
-    common_parser.add_argument(
-        "-c",
-        "--config",
-        default=DEFAULT_CONFIG,
-        help="Set config file. Optional as default value is .eskit/config.json",
-        type=str,
-    )
+    if not ai_dispatch:
+        config_argument = common_parser.add_argument(
+            "-c",
+            "--config",
+            default=DEFAULT_CONFIG,
+            help="Set config file. Optional as default value is .eskit/config.json",
+            type=str,
+        )
+        set_cli_only(config_argument)
     common_parser.add_argument(
         "--host",
         help="Specify which host to operate. Optional if found in .current_host file.",
@@ -1539,9 +1587,10 @@ def build_parser():
 
     sub = p.add_subparsers(dest="command")
 
-    from eskit.cli_mcp import add_mcp_commands
+    if not ai_dispatch:
+        from eskit.cli_mcp import add_mcp_commands
 
-    add_mcp_commands(sub, default_config=DEFAULT_CONFIG)
+        add_mcp_commands(sub, default_config=DEFAULT_CONFIG)
 
     # Init command
     init = sub.add_parser(
