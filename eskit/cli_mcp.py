@@ -30,6 +30,10 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             parser.add_argument("tool", help="Exact original remote tool name.")
         if command == "call":
             parser.add_argument(
+                "-d", "--debug", dest="mcp_debug", action="store_true",
+                help="Write bounded MCP response diagnostics to stderr.",
+            )
+            parser.add_argument(
                 "--args", required=True,
                 help="JSON argument object. Shell history and process listings can expose values.",
             )
@@ -108,6 +112,10 @@ def _call_outcome(invocation):
             "invocation_attempts": execution.invocation_attempts,
             "permitted_requests": execution.permitted_requests,
             "cleanup_reason": execution.cleanup_reason,
+            **({"external_error": {
+                "code": execution.external_error.code,
+                "message": execution.external_error.message,
+            }} if execution.external_error is not None else {}),
         },
         "processing": {
             "status": processing.status.value, "reason": processing.reason,
@@ -152,6 +160,10 @@ def _run_remote(args, servers, manager, submitted):
         snapshot, servers, manager, generated, submitted,
         confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
     )
+    if args.mcp_debug and invocation.execution.diagnostic is not None:
+        from eskit.render.mcp import render_response_diagnostic
+
+        render_response_diagnostic(invocation.execution.diagnostic, invocation.execution.external_error)
     return _call_outcome(invocation)
 
 

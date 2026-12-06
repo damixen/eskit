@@ -8,7 +8,7 @@ import math
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
-from mcp.types import CallToolResult, ResourceLink, TextContent
+from mcp.types import AudioContent, CallToolResult, EmbeddedResource, ImageContent, ResourceLink, TextContent
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
@@ -28,6 +28,13 @@ from eskit.ai.processing import (
     run_processing,
 )
 from eskit.config.types import DEFAULT_MAX_RESULT_BYTES, MCPServerConfig
+
+
+_UNSUPPORTED_TYPES = {ImageContent: "image", AudioContent: "audio", EmbeddedResource: "resource"}
+
+
+class _UnsupportedContent(ValueError):
+    pass
 
 
 class _InvalidContent(ValueError):
@@ -65,7 +72,7 @@ def _normalize(raw: CallToolResult, server_id: str, tool_name: str) -> ExternalT
     if type(raw.is_error) is not bool:
         raise _InvalidContent
     content: list[ExternalText | ExternalResourceLink] = []
-    for block in raw.content:
+    for index, block in enumerate(raw.content):
         if isinstance(block, TextContent) and block.type == "text":
             content.append(ExternalText(_string(block.text)))
         elif isinstance(block, ResourceLink) and block.type == "resource_link":
@@ -75,6 +82,11 @@ def _normalize(raw: CallToolResult, server_id: str, tool_name: str) -> ExternalT
                 _string(block.mime_type) if block.mime_type is not None else None,
             ))
         else:
+            label = _UNSUPPORTED_TYPES.get(type(block))
+            if label is not None and block.type == label:
+                raise _UnsupportedContent(
+                    f"MCP result contains unsupported content type '{label}' at content[{index}]."
+                )
             raise _InvalidContent
     structured = raw.structured_content
     if structured is not None and type(structured) is not dict:
@@ -228,9 +240,11 @@ def process_mcp_execution_result(
         return ProcessingResult(
             ProcessingStatus.BLOCKED, "invalid_encoding", "MCP result contains invalid UTF-8 or excessively nested data.",
         )
+    except _UnsupportedContent as error:
+        return ProcessingResult(ProcessingStatus.BLOCKED, "unsupported_content_type", str(error))
     except _InvalidContent:
         return ProcessingResult(
-            ProcessingStatus.BLOCKED, "invalid_content", "MCP result contains invalid JSON or unsupported content.",
+            ProcessingStatus.BLOCKED, "invalid_content", "MCP result contains invalid JSON or malformed content.",
         )
     except Exception:
         return ProcessingResult(

@@ -120,13 +120,13 @@ def render_object(rows):
 
 
 def render_heading(
-    title: str, skip_newline: bool = False, skip_underline: bool = False
+    title: str, skip_newline: bool = False, skip_underline: bool = False, *, file=None
 ):
     if not skip_newline:
-        print()
-    print(title)
+        print(file=file)
+    print(title, file=file)
     if not skip_underline:
-        print("-" * len(title))
+        print("-" * len(title), file=file)
 
 
 def render_context(context: dict[str, Any] | None):

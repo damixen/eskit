@@ -83,8 +83,8 @@ class MCPClient:
     ):
         self._url = url
         self._server_id = server_id
-        self._guard = InvocationGuard(url, server_id)
         self._headers = dict(headers or {})
+        self._guard = InvocationGuard(url, server_id, protected_values=self._headers.values())
         self._timeout = timeout
         self._borrowed_portal = portal
         self._portal = None
@@ -106,7 +106,10 @@ class MCPClient:
         negotiating = True
 
         async def observe_response(response):
-            if not negotiating or response.request.method != "POST":
+            if not negotiating:
+                await self._guard.observe_response(response)
+                return
+            if response.request.method != "POST":
                 return
             request = json.loads(response.request.content)
             if request.get("method") in {"initialize", "server/discover"}:
@@ -167,7 +170,7 @@ class MCPClient:
             sleep(1.0)
 
     def _connect_once(self):
-        self._guard = InvocationGuard(self._url, self._server_id)
+        self._guard = InvocationGuard(self._url, self._server_id, protected_values=self._headers.values())
         handshake_status: list[int] = []
         stack = ExitStack()
         try:

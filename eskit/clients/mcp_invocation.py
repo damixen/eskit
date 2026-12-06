@@ -16,6 +16,10 @@ from mcp.shared.inbound import (
 )
 from pydantic import TypeAdapter, ValidationError
 
+from eskit.clients.mcp_error_diagnostics import (
+    DiagnosticStream, ExternalError, ResponseCapture, ResponseDiagnostic,
+)
+
 
 _MODERN_VERSION = "2026-07-28"
 _LEGACY_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26"}
@@ -48,6 +52,8 @@ class InvocationOutcome:
     permitted_requests: int = 0
     raw_result: types.CallToolResult | None = field(default=None, repr=False)
     guard_rejected: bool = False
+    external_error: ExternalError | None = field(default=None, repr=False)
+    diagnostic: ResponseDiagnostic | None = field(default=None, repr=False)
 
 
 class AuthorizationError(ValueError):
@@ -65,6 +71,9 @@ class _Accounting:
     permitted: int = 0
     violation: str | None = None
     active: bool = True
+    request: httpx2.Request | None = field(default=None, repr=False)
+    request_id: int | str | None = None
+    response: ResponseCapture | None = field(default=None, repr=False)
 
 
 def _canonical(value):
@@ -81,9 +90,10 @@ def _unique_object(items):
 
 
 class InvocationGuard:
-    def __init__(self, destination: str, server_id: str | None):
+    def __init__(self, destination: str, server_id: str | None, *, protected_values=()):
         self.destination = str(httpx2.URL(destination))
         self.server_id = server_id
+        self._protected_values = protected_values
         self.generation = uuid4().hex
         self.revision = 0
         self.notification_revision = 0
@@ -213,6 +223,48 @@ class InvocationGuard:
         if parameters != auth.parameter_headers:
             self._reject(state, "parameter_header_mismatch")
         state.permitted += 1
+        state.request = request
+        state.request_id = payload["id"]
+
+    async def observe_response(self, response):
+        state = _SCOPE.get()
+        if (
+            state is None or state.guard is not self or not state.active
+            or state.violation or response.request is not state.request
+        ):
+            return
+        try:
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if content_type != "application/json":
+                note = "SSE body omitted" if content_type == "text/event-stream" else "non-JSON body omitted"
+            elif encoding not in {"", "identity"}:
+                note = "encoded body omitted"
+            else:
+                note = "JSON"
+            state.response = capture = ResponseCapture(response.status_code, note)
+            if note == "JSON":
+                try:
+                    buffered = response.content
+                except httpx2.ResponseNotRead:
+                    response.stream = DiagnosticStream(response.stream, capture)
+                else:
+                    capture.append(buffered)
+                    capture.complete = True
+        except Exception:
+            # Observation cannot prevent the SDK from handling the response.
+            state.response = None
+
+    def _diagnostics(self, state, error):
+        try:
+            name = type(error).__name__
+            if state.response is not None:
+                if isinstance(error, MCPError):
+                    return state.response.describe(state.request_id, error, name, self._protected_values)
+                return None, ResponseDiagnostic(state.response.status, name, "body omitted")
+            return None, ResponseDiagnostic(None, name, "response capture unavailable")
+        except Exception:
+            return None, None
 
     async def invoke(self, sdk, auth, state) -> InvocationOutcome:
         self._consumed.add(auth.invocation_id)
@@ -229,15 +281,27 @@ class InvocationGuard:
                 return InvocationOutcome(state.violation, state.permitted, guard_rejected=True)
             if error.code == types.HEADER_MISMATCH:
                 self.revision += 1
-                return InvocationOutcome("header_mismatch", state.permitted)
-            if state.permitted == 0:
+                reason = "header_mismatch"
+            elif state.permitted == 0:
                 return InvocationOutcome("request_not_sent")
-            if error.code == -32700:
-                return InvocationOutcome("invalid_response", state.permitted)
-            return InvocationOutcome("request_timeout" if error.code == -32001 else "request_failed", state.permitted)
-        except ValidationError:
-            return InvocationOutcome("invalid_response", state.permitted)
+            elif error.code == -32700:
+                reason = "invalid_response"
+            elif error.code == -32001:
+                reason = "request_timeout"
+            else:
+                reason = "request_failed"
+            external, diagnostic = self._diagnostics(state, error)
+            return InvocationOutcome(
+                reason, state.permitted,
+                external_error=external if reason in {"header_mismatch", "request_failed"} else None,
+                diagnostic=diagnostic,
+            )
+        except ValidationError as error:
+            _, diagnostic = self._diagnostics(state, error)
+            return InvocationOutcome("invalid_response", state.permitted, diagnostic=diagnostic)
         finally:
+            if state.response is not None:
+                state.response.body.clear()
             state.active = False
             _SCOPE.reset(token)
 
@@ -263,4 +327,5 @@ class InvocationGuard:
             ):
                 raise
             reason = "request_failed" if state.permitted else "request_not_sent"
-            return InvocationOutcome(reason, state.permitted)
+            _, diagnostic = self._diagnostics(state, error) if state.permitted else (None, None)
+            return InvocationOutcome(reason, state.permitted, diagnostic=diagnostic)

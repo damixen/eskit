@@ -72,19 +72,25 @@ def test_normalize_order_provenance_copy_and_metadata_exclusion():
     assert raw.structured_content == {"nested": [{"value": 2}]}
 
 
-@pytest.mark.parametrize("unsupported", [
-    ImageContent(data="AA==", mime_type="image/png"),
-    AudioContent(data="AA==", mime_type="audio/wav"),
-    EmbeddedResource(resource=TextResourceContents(uri="file:///fixture", text="private")),
-    {"type": "future"},
+@pytest.mark.parametrize(("unsupported", "label"), [
+    (ImageContent(data="AA==", mime_type="image/png"), "image"),
+    (AudioContent(data="AA==", mime_type="audio/wav"), "audio"),
+    (EmbeddedResource(resource=TextResourceContents(uri="file:///fixture", text="private")), "resource"),
+    ({"type": "future"}, None),
 ])
-def test_unsupported_mixed_block_rejects_entire_result(unsupported):
-    raw = CallToolResult.model_construct(
-        content=[TextContent(text="otherwise valid"), unsupported],
-    )
+def test_unsupported_mixed_block_rejects_entire_result(unsupported, label):
+    raw = CallToolResult.model_construct(content=[TextContent(text="otherwise valid"), unsupported])
     outcome = process(raw)
-    assert (outcome.status, outcome.reason, outcome.data) == (ProcessingStatus.BLOCKED, "invalid_content", None)
+    assert (outcome.status, outcome.data) == (ProcessingStatus.BLOCKED, None)
+    if label is None:
+        assert outcome.reason == "invalid_content"
+        assert "future" not in outcome.message
+    else:
+        assert outcome.reason == "unsupported_content_type"
+        assert outcome.message == f"MCP result contains unsupported content type '{label}' at content[1]."
     assert "otherwise valid" not in repr(outcome)
+    assert "AA==" not in repr(outcome)
+    assert "file:///fixture" not in repr(outcome)
 
 
 @pytest.mark.parametrize(

@@ -25,9 +25,10 @@ def config_path(tmp_path, **settings):
     return path
 
 
-def cli(path, *args, as_json=True):
+def cli(path, *args, as_json=True, debug=False):
     parsed = build_parser().parse_args([
         "mcp", *args, "--config", str(path), *(["--json"] if as_json else []),
+        *(["--debug"] if debug else []),
     ])
     return parsed.function(parsed)
 
@@ -149,7 +150,10 @@ def test_operator_call_reuses_controlled_execution_and_processing(tmp_path, caps
         assert (processed["result"] is not None) == (processing == "accepted")
         if processing == "accepted":
             assert processed["result"]["structured_content"] == {"observed": True}
-    assert "Raw fixture response" not in output.out + output.err
+    if case == "mismatch":
+        assert result["execution"]["external_error"]["message"] == "Raw fixture response"
+    else:
+        assert "external_error" not in result["execution"]
     assert len(wire.calls) == 1 and wire.methods.count("tools/list") == 1
 
 
@@ -289,7 +293,10 @@ def test_rich_accepted_output_preserves_order_without_fetching_resources(tmp_pat
             "structured_content": {"rows": [{"name": "one", "value": 3}, {"name": "two", "value": 4}]},
         }
     else:
-        assert output.out.index("first\\u001b") < output.out.index("resource.invalid")
+        assert output.out.index("External Tool Result") < output.out.index("first\\u001b")
+        assert output.out.index("first\\u001b") < output.out.index("Resource Links") < output.out.index("resource.invalid")
+        assert "Name:        fixture\\u202e" in output.out
+        assert "Description: Description\\u0007" in output.out
         assert output.out.index("resource.invalid") < output.out.index('{"unparsed":"text"}')
         assert "rows\nname" in output.out
     assert wire.methods == ["server/discover", "tools/list", "tools/call"]
@@ -424,3 +431,162 @@ with MonkeyPatch.context() as patch, Wire().manager(patch):
     envelope = json.loads(proc.stdout)
     assert envelope["status"] == "canceled"
     assert envelope["execution"]["permitted_requests"] == 0
+
+
+class ErrorStream(httpx2.AsyncByteStream):
+    def __init__(self, body):
+        self.body = body
+        self.reads = self.closes = 0
+
+    async def __aiter__(self):
+        self.reads += 1
+        yield self.body[:17]
+        yield self.body[17:]
+
+    async def aclose(self):
+        self.closes += 1
+
+
+class ErrorWire(Wire):
+    def __init__(self, status, message="Sampling unavailable", *, representation="json"):
+        super().__init__()
+        self.status = status
+        self.message = message
+        self.representation = representation
+        self.stream = None
+
+    async def respond(self, request):
+        payload = json.loads(request.content)
+        if payload["method"] != "tools/call":
+            return await super().respond(request)
+        self.calls.append((payload["params"], request.headers))
+        reply = {"jsonrpc": "2.0", "id": payload["id"], "error": {
+            "code": -32021, "message": self.message,
+            "data": {"requiredCapabilities": {"sampling": {"secret": "omit-me"}}, "private": "omit-me"},
+        }}
+        body = json.dumps(reply).encode()
+        if self.representation == "malformed":
+            body = b'{"incomplete":'
+        elif self.representation == "wrong_id":
+            reply["id"] = payload["id"] + 1
+            body = json.dumps(reply).encode()
+        self.stream = ErrorStream(body)
+        content_type = "text/plain" if self.representation == "plain" else "application/json"
+        return httpx2.Response(self.status, headers={"Content-Type": content_type}, stream=self.stream)
+
+
+@pytest.mark.parametrize(("status", "debug", "as_json"), [(400, True, True), (200, False, True), (400, False, False)])
+def test_verified_external_error_separates_diagnostics(tmp_path, capsys, monkeypatch, status, debug, as_json):
+    wire = ErrorWire(status, "Sampling unavailable\x1b[31m")
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, pre_confirmed=["echo"]), "call", ID, "echo",
+                   "--args", '{"value":"fixture"}', debug=debug, as_json=as_json) == ExitCode.FAILURE
+    output = capsys.readouterr()
+    assert "omit-me" not in output.out + output.err
+    assert "\x1b" not in output.out + output.err
+    assert (wire.stream.reads, wire.stream.closes, len(wire.calls)) == (1, 1, 1)
+    expected = {"code": -32021, "message": "Sampling unavailable\\u001b[31m"}
+    if as_json:
+        assert "External Tool Error" not in output.out + output.err
+        execution = json.loads(output.out)["execution"]
+        assert execution["external_error"] == expected
+        assert (execution["status"], execution["reason"]) == ("invocation_failed", "request_failed")
+        assert execution["invocation_attempts"] == execution["permitted_requests"] == 1
+    else:
+        assert output.out == "MCP execution invocation_failed (request_failed)\n"
+        assert output.err.splitlines() == [
+            "MCP request failed. The remote execution outcome is unknown.",
+            "",
+            "External Tool Error",
+            "-------------------",
+            "Code:    -32021",
+            "Message: Sampling unavailable\\u001b[31m",
+        ]
+    if debug:
+        assert output.err.startswith("MCP response debug ")
+        detail = json.loads(output.err.removeprefix("MCP response debug "))
+        assert detail["http_status"] == 400 and detail["sdk_exception"] == "MCPError"
+        assert detail["error"] == expected and detail["required_capabilities"] == ["sampling"]
+    else:
+        assert "MCP response debug" not in output.err
+
+
+@pytest.mark.parametrize(("representation", "message", "note"), [
+    ("plain", "unsafe body", "non-JSON body omitted"),
+    ("malformed", "unsafe body", "no matching JSON-RPC error"),
+    ("wrong_id", "unsafe body", "no matching JSON-RPC error"),
+    ("json", "a " * 4500, "JSON body exceeds capture limit"),
+])
+def test_unverified_responses_have_no_external_error(tmp_path, capsys, monkeypatch, representation, message, note):
+    wire = ErrorWire(400, message, representation=representation)
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, pre_confirmed=["echo"]), "call", ID, "echo",
+                   "--args", '{"value":"fixture"}', debug=True) == ExitCode.FAILURE
+    output = capsys.readouterr()
+    execution = json.loads(output.out)["execution"]
+    assert execution["reason"] == "request_failed"
+    assert "external_error" not in execution
+    assert note in output.err and "unsafe body" not in output.out + output.err
+    assert wire.stream.closes == len(wire.calls) == 1
+    assert wire.stream.reads == (representation != "plain")
+
+
+@pytest.mark.parametrize("message", ["See https://user:private@fixture.invalid", "API key: super-private", "word " * 200])
+def test_external_message_is_withheld_or_bounded(tmp_path, capsys, monkeypatch, message):
+    wire = ErrorWire(400, message)
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, pre_confirmed=["echo"]), "call", ID, "echo",
+                   "--args", '{"value":"fixture"}', debug=True) == ExitCode.FAILURE
+    output = capsys.readouterr()
+    external = json.loads(output.out)["execution"]["external_error"]
+    assert external["code"] == -32021
+    assert "private" not in output.out + output.err
+    if message.startswith("word"):
+        assert len(external["message"]) == 512 and external["message"].endswith("…")
+    else:
+        assert "withheld" in external["message"]
+
+
+def test_capture_failure_does_not_change_execution(tmp_path, capsys, monkeypatch):
+    def fail_capture(*args):
+        raise ValueError("failure in diagnostics")
+
+    monkeypatch.setattr("eskit.clients.mcp_error_diagnostics.ResponseCapture.append", fail_capture)
+    wire = ErrorWire(400)
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, pre_confirmed=["echo"]), "call", ID, "echo",
+                   "--args", '{"value":"fixture"}', debug=True) == ExitCode.FAILURE
+    output = capsys.readouterr()
+    execution = json.loads(output.out)["execution"]
+    assert (execution["reason"], execution["permitted_requests"]) == ("request_failed", 1)
+    assert "external_error" not in execution
+    assert "capture unavailable" in output.err
+    assert (wire.stream.reads, wire.stream.closes, len(wire.calls)) == (1, 1, 1)
+
+
+def test_protocol_error_cannot_carry_over_to_next_call(monkeypatch):
+    from eskit.tests.test_mcp_controlled_invocation import register, run
+
+    wire = ErrorWire(400)
+    with wire.manager(monkeypatch) as (manager, servers):
+        context = register(manager, servers)
+        first = run(context, servers, manager)
+        wire.representation = "plain"
+        second = run(context, servers, manager)
+    assert first.external_error.code == -32021
+    assert second.external_error is None
+    assert second.diagnostic.body_note == "non-JSON body omitted"
+    assert first.permitted_requests == second.permitted_requests == 1
+    assert len(wire.calls) == 2
+
+
+
+def test_reflected_configured_header_value_is_withheld(tmp_path, capsys, monkeypatch):
+    wire = ErrorWire(400, "Server rejected local-fixture-1234")
+    config = config_path(tmp_path, pre_confirmed=["echo"], headers={"X-Fixture": "local-fixture-1234"})
+    with wire.manager(monkeypatch):
+        assert cli(config, "call", ID, "echo", "--args", '{"value":"fixture"}', debug=True) == ExitCode.FAILURE
+    output = capsys.readouterr()
+    assert wire.calls[0][1]["X-Fixture"] == "local-fixture-1234"
+    assert "withheld" in json.loads(output.out)["execution"]["external_error"]["message"]
+    assert "local-fixture-1234" not in output.out + output.err

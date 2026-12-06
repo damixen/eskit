@@ -13,6 +13,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from eskit.clients.mcp_client import MCPClientError
+from eskit.clients.mcp_error_diagnostics import ExternalError, ResponseDiagnostic
 from eskit.clients.mcp_invocation import AuthorizationError
 from eskit.clients.mcp_policy import evaluate_mcp_confirmation
 
@@ -49,6 +50,8 @@ class MCPExecutionResult:
     raw_result: CallToolResult | None = field(default=None, repr=False)
     permitted_requests: int = 0
     cleanup_reason: str | None = None
+    external_error: ExternalError | None = field(default=None, repr=False)
+    diagnostic: ResponseDiagnostic | None = field(default=None, repr=False)
 
 
 def _copy_json(value):
@@ -80,10 +83,11 @@ def execute_mcp_tool(
         return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="unregistered_tool",
                                   message="MCP tool is not registered.")
 
-    def outcome(status, *, reason=None, message=None, attempts=0, raw_result=None, permitted=0, cleanup=None):
+    def outcome(status, *, reason=None, message=None, attempts=0, raw_result=None, permitted=0, cleanup=None,
+                external_error=None, diagnostic=None):
         return MCPExecutionResult(
             status, binding.server_id, binding.remote_tool_name, attempts, reason, message,
-            raw_result, permitted, cleanup,
+            raw_result, permitted, cleanup, external_error, diagnostic,
         )
 
     definition = context.mcp_definition(tool_name)
@@ -186,11 +190,13 @@ def execute_mcp_tool(
     if invocation.reason in {"header_mismatch", "input_required", "invalid_response", "unsupported_result_type"}:
         return outcome(MCPExecutionStatus.RESPONSE_REJECTED, reason=invocation.reason,
                        message="MCP response was rejected. Remote effects are not established.",
-                       attempts=1, permitted=permitted)
+                       attempts=1, permitted=permitted, external_error=invocation.external_error,
+                       diagnostic=invocation.diagnostic)
     if invocation.reason:
         return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason=invocation.reason,
                        message="MCP request failed. The remote execution outcome is unknown.",
-                       attempts=1, permitted=permitted)
+                       attempts=1, permitted=permitted, external_error=invocation.external_error,
+                       diagnostic=invocation.diagnostic)
     raw_result = invocation.raw_result
     status = MCPExecutionStatus.REMOTE_ERROR if raw_result.is_error else MCPExecutionStatus.SUCCESS
     return outcome(status, attempts=1, permitted=permitted, raw_result=raw_result)

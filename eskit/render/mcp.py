@@ -6,6 +6,7 @@ import unicodedata
 from dataclasses import asdict
 
 from eskit.ai.external_result import ExternalResourceLink, ExternalText
+from eskit.render.generic import render_heading
 
 
 def terminal_text(text: str, *, multiline: bool = False) -> str:
@@ -78,18 +79,47 @@ def render_cli_outcome(status: str, data, *, as_json: bool, diagnostic: str | No
                 render_external_result(processed["result"])
         elif status == "success":
             render_data(data["data"])
-    if diagnostic and not as_json:
-        print(terminal_text(diagnostic), file=sys.stderr)
+    if not as_json:
+        if diagnostic:
+            print(terminal_text(diagnostic), file=sys.stderr)
+        external = data.get("execution", {}).get("external_error")
+        if external is not None:
+            render_heading("External Tool Error", file=sys.stderr)
+            print(f"Code:    {external['code']}", file=sys.stderr)
+            print(f"Message: {terminal_text(external['message'])}", file=sys.stderr)
+
+
+def render_response_diagnostic(diagnostic, external_error) -> None:
+    detail = {
+        "http_status": diagnostic.http_status,
+        "sdk_exception": diagnostic.sdk_exception,
+        "body": diagnostic.body_note,
+    }
+    if external_error is not None:
+        detail["error"] = {"code": external_error.code, "message": external_error.message}
+    if diagnostic.required_capabilities:
+        detail["required_capabilities"] = diagnostic.required_capabilities
+    print("MCP response debug " + json.dumps(detail, ensure_ascii=True), file=sys.stderr)
 
 
 def render_external_result(result) -> None:
+    render_heading("External Tool Result")
+    previous_link = False
     for block in result.content:
         if isinstance(block, ExternalText):
+            if previous_link:
+                print()
             print(terminal_text(block.text, multiline=True))
         elif isinstance(block, ExternalResourceLink):
-            print(terminal_text(f"{block.name} ({block.uri})"))
+            if not previous_link:
+                render_heading("Resource Links")
+            else:
+                print()
+            print(f"Name:        {terminal_text(block.name)}")
+            print(f"URI:         {terminal_text(block.uri)}")
             if block.description is not None:
-                print(terminal_text(block.description, multiline=True))
+                print(f"Description: {terminal_text(block.description)}")
+        previous_link = isinstance(block, ExternalResourceLink)
     if result.structured_content is not None:
         render_data(result.structured_content)
 

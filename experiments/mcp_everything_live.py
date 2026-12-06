@@ -295,7 +295,8 @@ class Harness:
             ("unsupported_embedded_resource", "get-resource-reference", {"resourceType": "Text", "resourceId": 2}),
         ):
             self.call(key, tool, arguments, lambda o, p, _: o["exit_code"] == 1 and
-                      o["processing_status"] == "blocked" and not o["accepted_result_present"],
+                      o["processing_status"] == "blocked" and
+                      o["processing_reason"] == "unsupported_content_type" and not o["accepted_result_present"],
                       expected="Correctly rejected")
         self.record("unsupported_audio", "Not exercised", reason="No audio fixture in the verified allowlist.")
         self.call("long_operation", "trigger-long-running-operation", {"duration": 1, "steps": 2}, accepted)
