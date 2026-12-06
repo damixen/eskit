@@ -23,6 +23,8 @@ from eskit.command.passes import (
 if TYPE_CHECKING:
     from mcp.types import Tool
 
+    from eskit.clients.mcp_invocation import CatalogToken
+
 
 NATIVE_CONTEXTS = frozenset(
     {
@@ -74,6 +76,7 @@ class ContextPreparationError(ValueError):
 class MCPToolBinding:
     server_id: str
     remote_tool_name: str
+    registration: "CatalogToken | None" = field(default=None, compare=False, repr=False)
 
 
 @dataclass

@@ -76,7 +76,7 @@ class MCPClientManager:
                     reason="runtime_start_failed",
                 ) from None
 
-        client = MCPClient(server["url"], headers=headers, portal=self._portal)
+        client = MCPClient(server["url"], headers=headers, portal=self._portal, server_id=server_id)
         def observe_connection(event, data):
             self._observe(event, {"server_id": server_id, **data})
 
@@ -121,6 +121,16 @@ class MCPClientManager:
             else:
                 return
             raise MCPClientError(f"MCP server {server_id!r} cleanup failed.") from None
+
+    def invalidate(self, server_id: str, expected: MCPClient) -> str | None:
+        """Remove a failed connection before attempting its teardown."""
+        if self._clients.get(server_id) is not expected:
+            return None
+        try:
+            self.disconnect(server_id)
+        except MCPClientError:
+            return "client_cleanup_failed"
+        return None
 
     def close(self):
         self._close()

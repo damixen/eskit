@@ -7,6 +7,7 @@ from mcp.types import Tool
 
 from eskit.clients.mcp_client import MCPClientError, MCPObserver
 from eskit.clients.mcp_client_manager import MCPClientManager
+from eskit.clients.mcp_invocation import CatalogToken
 from eskit.config.types import MCPServerConfig
 
 
@@ -18,6 +19,7 @@ _LIST_SECONDS = 60.0
 class MCPDiscoveryResult:
     tools: tuple[Tool, ...]
     missing_includes: tuple[str, ...]
+    registration: CatalogToken
 
 
 def discover_mcp_tools(
@@ -40,6 +42,7 @@ def discover_mcp_tools(
         observe("mcp.tool_discovery_started", {"server_id": server_id, "max_tools": max_tools})
     try:
         client = manager.connect(server_id)
+        notifications = client.catalog_notifications
         deadline = monotonic() + _LIST_SECONDS
         cursor = None
         seen_cursors: set[str] = set()
@@ -89,7 +92,10 @@ def discover_mcp_tools(
                     raise MCPClientError("MCP discovery exceeded its page limit.", reason="page_limit")
                 seen_cursors.add(cursor)
 
-        return MCPDiscoveryResult(tuple(tools.values()), missing)
+        registration = client.catalog_token
+        if client.catalog_notifications != notifications:
+            raise MCPClientError("MCP catalog changed during discovery.", reason="stale_registration")
+        return MCPDiscoveryResult(tuple(tools.values()), missing, registration)
     except MCPClientError as error:
         termination = error.reason
         raise

@@ -13,6 +13,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from eskit.clients.mcp_client import MCPClientError
+from eskit.clients.mcp_invocation import AuthorizationError
 from eskit.clients.mcp_policy import evaluate_mcp_confirmation
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ class MCPExecutionStatus(StrEnum):
     SUCCESS = "success"
     REMOTE_ERROR = "remote_error"
     INVOCATION_FAILED = "invocation_failed"
+    RESPONSE_REJECTED = "response_rejected"
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,8 @@ class MCPExecutionResult:
     reason: str | None = None
     message: str | None = None
     raw_result: CallToolResult | None = field(default=None, repr=False)
+    permitted_requests: int = 0
+    cleanup_reason: str | None = None
 
 
 def _copy_json(value):
@@ -76,9 +80,10 @@ def execute_mcp_tool(
         return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="unregistered_tool",
                                   message="MCP tool is not registered.")
 
-    def outcome(status, *, reason=None, message=None, attempts=0, raw_result=None):
+    def outcome(status, *, reason=None, message=None, attempts=0, raw_result=None, permitted=0, cleanup=None):
         return MCPExecutionResult(
-            status, binding.server_id, binding.remote_tool_name, attempts, reason, message, raw_result,
+            status, binding.server_id, binding.remote_tool_name, attempts, reason, message,
+            raw_result, permitted, cleanup,
         )
 
     definition = context.mcp_definition(tool_name)
@@ -127,6 +132,18 @@ def execute_mcp_tool(
         return outcome(MCPExecutionStatus.REJECTED, reason=decision.reason,
                        message="MCP confirmation policy is invalid.")
 
+    try:
+        client = manager.get(binding.server_id)
+    except MCPClientError:
+        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason="client_unavailable",
+                       message="MCP client is unavailable for the registered server.")
+
+    try:
+        authorization = client.prepare_invocation(binding.registration, definition, submitted)
+    except AuthorizationError as failure:
+        return outcome(MCPExecutionStatus.REJECTED, reason=str(failure),
+                       message="MCP registration or request contract is unavailable. Start a new session if stale.")
+
     if decision.required:
         destructive = decision.reason == "destructive_hint"
         try:
@@ -152,18 +169,28 @@ def execute_mcp_tool(
             return outcome(MCPExecutionStatus.CANCELED, reason="confirmation_not_granted",
                            message="MCP invocation was not confirmed.")
 
-    try:
-        client = manager.get(binding.server_id)
-    except MCPClientError:
-        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason="client_unavailable",
-                       message="MCP client is unavailable for the registered server.")
-
-    try:
-        raw_result = client.call_tool(definition.name, submitted)
-    except MCPClientError as failure:
-        reason = failure.reason if failure.reason in ("request_timeout", "request_failed") else "request_failed"
-        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason=reason, attempts=1,
-                       message="MCP tool request failed. The remote execution outcome is unknown.")
-
+    invocation = client.invoke_authorized(authorization)
+    permitted = invocation.permitted_requests
+    if invocation.guard_rejected:
+        cleanup = manager.invalidate(binding.server_id, client)
+        status = MCPExecutionStatus.INVOCATION_FAILED if permitted else MCPExecutionStatus.REJECTED
+        message = (
+            "MCP request guard rejected a later request. The earlier remote outcome is unknown."
+            if permitted else "MCP request failed the pre-send authorization guard."
+        )
+        return outcome(status, reason=invocation.reason, message=message,
+                       attempts=1, permitted=permitted, cleanup=cleanup)
+    if invocation.reason in {"stale_registration", "authorization_consumed", "request_not_sent"}:
+        return outcome(MCPExecutionStatus.REJECTED, reason=invocation.reason, attempts=1,
+                       message="MCP authorization could not be sent.")
+    if invocation.reason in {"header_mismatch", "input_required", "invalid_response", "unsupported_result_type"}:
+        return outcome(MCPExecutionStatus.RESPONSE_REJECTED, reason=invocation.reason,
+                       message="MCP response was rejected. Remote effects are not established.",
+                       attempts=1, permitted=permitted)
+    if invocation.reason:
+        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason=invocation.reason,
+                       message="MCP request failed. The remote execution outcome is unknown.",
+                       attempts=1, permitted=permitted)
+    raw_result = invocation.raw_result
     status = MCPExecutionStatus.REMOTE_ERROR if raw_result.is_error else MCPExecutionStatus.SUCCESS
-    return outcome(status, attempts=1, raw_result=raw_result)
+    return outcome(status, attempts=1, permitted=permitted, raw_result=raw_result)

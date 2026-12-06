@@ -15,6 +15,7 @@ from eskit.ai.mcp_execution import (
     execute_mcp_tool,
 )
 from eskit.clients.mcp_client import MCPClientError
+from eskit.clients.mcp_invocation import InvocationOutcome
 
 
 TOOL = "mcp__a__b__echo"
@@ -47,8 +48,14 @@ def registered(*, hints=None, schema=SCHEMA, **settings):
     )
     assert builder.add_context("telemetry").status is ActivationStatus.LOADED
     manager.reset_mock()
-    manager.get.return_value.call_tool.return_value = CallToolResult(
-        content=[TextContent(type="text", text="raw-private-response")],
+    client = manager.get.return_value
+    client.prepare_invocation.side_effect = lambda token, definition, args: (
+        definition.name, json.loads(json.dumps(args))
+    )
+    client.invoke_authorized.return_value = InvocationOutcome(
+        permitted_requests=1, raw_result=CallToolResult(
+            content=[TextContent(type="text", text="raw-private-response")],
+        ),
     )
     return builder.get_context(), servers, manager
 
@@ -81,10 +88,10 @@ def test_exact_binding_approval_snapshot_and_raw_result_isolation():
     result = execute(fixture, args, confirm=approve)
     assert result.status is Status.SUCCESS
     assert result.invocation_attempts == 1
-    assert result.raw_result is manager.get.return_value.call_tool.return_value
+    assert result.raw_result is manager.get.return_value.invoke_authorized.return_value.raw_result
     assert "raw-private-response" not in repr(result)
     manager.get.assert_called_once_with("a__b")
-    manager.get.return_value.call_tool.assert_called_once_with("echo", {"data": {"count": 2}})
+    manager.get.return_value.invoke_authorized.assert_called_once_with(("echo", {"data": {"count": 2}}))
     manager.connect.assert_not_called()
 
 
@@ -149,7 +156,7 @@ def test_local_schema_refs_and_default_additional_properties():
     fixture = registered(schema=schema, pre_confirmed=["echo"])
     args = {"number": 1, "extra": ["unchanged"]}
     assert execute(fixture, args).status is Status.SUCCESS
-    fixture[2].get.return_value.call_tool.assert_called_once_with("echo", args)
+    fixture[2].get.return_value.invoke_authorized.assert_called_once_with(("echo", args))
 
 
 def test_external_reference_fails_without_fetching():
@@ -213,7 +220,7 @@ def test_confirmation_display_escapes_key_value_and_terminal_controls():
     display = confirm.call_args.args[0].display
     assert not any(char in display for char in "\x1b\r\x7f\u009b")
     assert json.loads(display.split("Arguments:\n")[1]) == args
-    fixture[2].get.return_value.call_tool.assert_called_once_with("echo", args)
+    fixture[2].get.return_value.invoke_authorized.assert_called_once_with(("echo", args))
 
 
 def test_unavailable_client_and_uncertain_invocation_failures_are_distinct():
@@ -224,36 +231,36 @@ def test_unavailable_client_and_uncertain_invocation_failures_are_distinct():
     assert (before.status, before.reason, before.invocation_attempts) == (
         Status.INVOCATION_FAILED, "client_unavailable", 0,
     )
-    manager.get.return_value.call_tool.assert_not_called()
+    manager.get.return_value.invoke_authorized.assert_not_called()
     manager.get.side_effect = None
-    manager.get.return_value.call_tool.side_effect = MCPClientError("raw transport detail", reason="request_timeout")
+    manager.get.return_value.invoke_authorized.return_value = InvocationOutcome("request_timeout", permitted_requests=1)
     after = execute(fixture)
     assert (after.status, after.reason, after.invocation_attempts) == (
         Status.INVOCATION_FAILED, "request_timeout", 1,
     )
     assert "outcome is unknown" in after.message
     assert "raw" not in before.message + after.message
-    manager.get.return_value.call_tool.assert_called_once()
+    manager.get.return_value.invoke_authorized.assert_called_once()
     manager.connect.assert_not_called()
 
 
 def test_remote_error_response_is_internal_and_has_one_attempt():
     fixture = registered(pre_confirmed=["echo"])
     raw = CallToolResult(is_error=True, content=[TextContent(type="text", text="raw remote error")])
-    fixture[2].get.return_value.call_tool.return_value = raw
+    fixture[2].get.return_value.invoke_authorized.return_value = InvocationOutcome(permitted_requests=1, raw_result=raw)
     result = execute(fixture)
     assert (result.status, result.invocation_attempts, result.raw_result) == (Status.REMOTE_ERROR, 1, raw)
     assert "raw remote error" not in repr(result)
-    fixture[2].get.return_value.call_tool.assert_called_once()
+    fixture[2].get.return_value.invoke_authorized.assert_called_once()
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, AssertionError])
 def test_unexpected_invocation_errors_propagate(error):
     fixture = registered(pre_confirmed=["echo"])
-    fixture[2].get.return_value.call_tool.side_effect = error
+    fixture[2].get.return_value.invoke_authorized.side_effect = error
     with pytest.raises(error):
         execute(fixture)
-    fixture[2].get.return_value.call_tool.assert_called_once()
+    fixture[2].get.return_value.invoke_authorized.assert_called_once()
 
 
 @pytest.mark.parametrize(

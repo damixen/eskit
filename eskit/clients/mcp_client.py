@@ -9,17 +9,19 @@ from time import monotonic, sleep
 from contextlib import ExitStack, asynccontextmanager
 
 import httpx2
-from anyio import fail_after
+from anyio import CancelScope, current_time, fail_after
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
+from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome
 from eskit.error import ESKitError
 
 
 MCPObserver = Callable[[str, dict], None]
 _RETRYABLE = {"connect_timeout", "connection_unavailable", "service_unavailable"}
+_CLEANUP_SECONDS = 5.0
 _TRANSIENT_ERRNOS = {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.ENETUNREACH}
 
 
@@ -77,8 +79,11 @@ class MCPClient:
         timeout: float = 30.0,
         *,
         portal: BlockingPortal | None = None,
+        server_id: str | None = None,
     ):
         self._url = url
+        self._server_id = server_id
+        self._guard = InvocationGuard(url, server_id)
         self._headers = dict(headers or {})
         self._timeout = timeout
         self._borrowed_portal = portal
@@ -101,21 +106,31 @@ class MCPClient:
             if request.get("method") in {"initialize", "server/discover"}:
                 handshake_status[:] = [response.status_code]
 
-        async with httpx2.AsyncClient(
-            headers=self._headers,
-            timeout=httpx2.Timeout(self._timeout),
-            follow_redirects=False,
-            event_hooks={"response": [observe_response]},
-        ) as http_client:
-            transport = streamable_http_client(self._url, http_client=http_client)
-            async with Client(
-                transport,
-                mode="auto",
-                read_timeout_seconds=self._timeout,
-                cache=None,
-            ) as client:
-                negotiating = False
-                yield client
+        # Enter outside the SDK's task groups so the deadline can cancel teardown.
+        with CancelScope() as teardown:
+            async with httpx2.AsyncClient(
+                headers=self._headers,
+                timeout=httpx2.Timeout(self._timeout),
+                follow_redirects=False,
+                event_hooks={"request": [self._guard.check], "response": [observe_response]},
+            ) as http_client:
+                transport = streamable_http_client(self._url, http_client=http_client)
+                async with Client(
+                    transport,
+                    mode="auto",
+                    read_timeout_seconds=self._timeout,
+                    cache=None,
+                    message_handler=self._guard.message,
+                ) as client:
+                    negotiating = False
+                    self._guard.negotiating = False
+                    try:
+                        yield client
+                    finally:
+                        self._guard.closing = True
+                        teardown.deadline = current_time() + _CLEANUP_SECONDS
+        if teardown.cancel_called:
+            raise MCPClientError("MCP client cleanup timed out.", reason="cleanup_timeout")
 
     def connect(self, *, observe: MCPObserver | None = None):
         if self.is_connected:
@@ -146,6 +161,7 @@ class MCPClient:
             sleep(1.0)
 
     def _connect_once(self):
+        self._guard = InvocationGuard(self._url, self._server_id)
         handshake_status: list[int] = []
         stack = ExitStack()
         try:
@@ -182,14 +198,27 @@ class MCPClient:
     def list_tools(self, *, cursor: str | None = None, timeout: float | None = None):
         async def list_page():
             if timeout is None:
-                return await self._client.list_tools(cursor=cursor)
+                return await self._guard.list_tools(self._client, cursor)
             with fail_after(timeout):
-                return await self._client.list_tools(cursor=cursor)
+                return await self._guard.list_tools(self._client, cursor)
 
         return self._call("tool discovery", list_page)
 
-    def call_tool(self, name: str, arguments: dict | None = None):
-        return self._call("tool call", lambda: self._client.call_tool(name, arguments))
+    @property
+    def catalog_token(self):
+        return self._guard.catalog
+
+    @property
+    def catalog_notifications(self) -> int:
+        return self._guard.notification_revision
+
+    def prepare_invocation(self, registration, tool, arguments):
+        return self._guard.prepare(self._client.protocol_version, registration, tool, arguments)
+
+    def invoke_authorized(self, authorization) -> InvocationOutcome:
+        if not self.is_connected:
+            return InvocationOutcome("request_not_sent")
+        return self._guard.invoke_blocking(self._portal, self._client, authorization)
 
     def _call(self, operation, call):
         if self._client is None:

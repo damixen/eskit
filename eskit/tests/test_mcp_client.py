@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from anyio.from_thread import start_blocking_portal
+from mcp.types import Tool as SDKTool
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from eskit.clients import mcp_client, mcp_client_manager
@@ -48,7 +49,10 @@ def sdk(monkeypatch):
     class Client:
         def __init__(self, url, **kwargs):
             self.url = url
+            assert callable(kwargs.pop("message_handler"))
             assert kwargs == {"mode": "auto", "read_timeout_seconds": 30.0, "cache": None}
+            self.protocol_version = "2025-11-25"
+            self.session = self
 
         async def __aenter__(self):
             if self.url in state.barriers:
@@ -70,7 +74,8 @@ def sdk(monkeypatch):
                 raise RuntimeError(SECRET)
             return TOOLS
 
-        async def call_tool(self, name, arguments):
+        async def send_request(self, request, _result_type):
+            name, arguments = request.params.name, request.params.arguments
             assert self.loop is asyncio.get_running_loop()
             if name == "fail":
                 return TOOL_ERROR
@@ -112,22 +117,26 @@ def assert_redacted(error, caplog):
 
 def test_standalone_reconnect_and_sdk_results(sdk, caplog):
     headers = {"X-Test": "original"}
-    client = MCPClient("https://a.example", headers=headers)
+    client = MCPClient("https://a.example", headers=headers, server_id="test")
     headers["X-Test"] = "mutated"
     assert sdk.events == []
     with pytest.raises(MCPClientError, match="not connected"):
         client.list_tools()
-    with pytest.raises(MCPClientError, match="not connected"):
-        client.call_tool("echo")
+    assert client.invoke_authorized(None).reason == "request_not_sent"
 
     with client as connected:
         assert connected is client.connect()
         assert len(sdk.portal_threads) == 1
         assert sdk.headers == [{"X-Test": "original"}]
         assert client.list_tools() is TOOLS
-        assert client.call_tool("echo", {"message": "hi"}).content[0].text == "hi"
-        assert client.call_tool("echo").content[0].text == ""
-        assert client.call_tool("fail") is TOOL_ERROR
+        def invoke(name, arguments):
+            tool = SDKTool(name=name, input_schema={"type": "object"})
+            authorization = client.prepare_invocation(client.catalog_token, tool, arguments)
+            return client.invoke_authorized(authorization).raw_result
+
+        assert invoke("echo", {"message": "hi"}).content[0].text == "hi"
+        assert invoke("echo", {}).content[0].text == ""
+        assert invoke("fail", {}) is TOOL_ERROR
         sdk.barriers["request"] = True
         with pytest.raises(MCPClientError, match="discovery failed") as error:
             client.list_tools()
@@ -440,7 +449,7 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
         assert ("mcp.session_ended" in types) == (mode == "interrupt")
 
 
-def test_real_sdk_paginates_and_validates_output_through_official_transport(monkeypatch):
+def test_real_sdk_paginates_and_preserves_output_for_local_validation(monkeypatch):
     import httpx2
 
     cursors = []
@@ -486,14 +495,15 @@ def test_real_sdk_paginates_and_validates_output_through_official_transport(monk
     monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: async_client(
         transport=httpx2.MockTransport(respond), **kwargs,
     ))
-    with MCPClient("https://example.invalid") as client:
+    with MCPClient("https://example.invalid", server_id="test") as client:
         first = client.list_tools(timeout=5)
         second = client.list_tools(cursor=first.next_cursor, timeout=5)
-        with pytest.raises(MCPClientError) as rejected:
-            client.call_tool("first", {})
-        assert rejected.value.reason == "request_failed"
-        assert "unexpected" not in str(rejected.value)
-        assert client.call_tool("first", {}).is_error
+        for is_error in (False, True):
+            authorization = client.prepare_invocation(client.catalog_token, first.tools[0], {})
+            outcome = client.invoke_authorized(authorization)
+            assert outcome.permitted_requests == 1
+            assert outcome.raw_result.is_error is is_error
+            assert outcome.raw_result.structured_content == {"unexpected": True}
     assert calls == ["first", "first"]
     assert [tool.name for tool in (*first.tools, *second.tools)] == ["first", "second"]
     assert cursors == [None, "opaque"]

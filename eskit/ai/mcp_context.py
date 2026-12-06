@@ -89,7 +89,7 @@ class MCPContextLoader:
                     "invalid_tool_schema", "A selected MCP tool has an invalid input schema."
                 ) from None
             result.tools.append(ToolDefinition(name, tool.description or "", deepcopy(tool.input_schema)))
-            result.bindings[name] = MCPToolBinding(server_id, tool.name)
+            result.bindings[name] = MCPToolBinding(server_id, tool.name, discovered.registration)
 
         result.original_tools[server_id] = deepcopy(discovered.tools)
         result.overview[server_id]["metadata"]["context_level"] = "active"
