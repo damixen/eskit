@@ -1,6 +1,7 @@
 """Native operator commands for configured MCP servers."""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 import json
 import logging
 import math
@@ -120,6 +121,8 @@ def _call_outcome(invocation):
         "processing": {
             "status": processing.status.value, "reason": processing.reason,
             "message": processing.message, "result": processing.data if accepted else None,
+            **({"transformation": asdict(invocation.transformation)}
+               if accepted and invocation.transformation is not None else {}),
         } if processing is not None else None,
     }, diagnostic
 

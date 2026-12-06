@@ -66,6 +66,11 @@ def _copy_json(value):
     raise _InvalidContent
 
 
+def _serialized_size(value) -> int:
+    envelope = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return len(envelope.encode("utf-8", errors="strict"))
+
+
 def _normalize(raw: CallToolResult, server_id: str, tool_name: str) -> ExternalToolResult:
     if not isinstance(raw, CallToolResult) or type(raw.content) is not list:
         raise _InvalidContent
@@ -103,10 +108,7 @@ class _SizeLimit:
 
     def process(self, data: ExternalToolResult) -> PassResult[ExternalToolResult]:
         try:
-            envelope = json.dumps(
-                asdict(data), ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"),
-            )
-            size = len(envelope.encode("utf-8", errors="strict"))
+            size = _serialized_size(asdict(data))
         except (UnicodeError, ValueError, RecursionError):
             return _block("invalid_encoding", "MCP result cannot be encoded as strict UTF-8 JSON.")
         if size > self.maximum:

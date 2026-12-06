@@ -199,6 +199,7 @@ def test_decoded_execution_and_processing_outcomes_are_separate(monkeypatch, cas
         outcome = execute_and_process_mcp_tool(
             snapshot, servers, manager, NAME, ARGS, confirm=lambda request: True,
         )
+        assert outcome.execution.raw_result is None
         if case == "schema":
             assert outcome.execution.status is Status.SUCCESS
             assert outcome.processing.status is ProcessingStatus.BLOCKED

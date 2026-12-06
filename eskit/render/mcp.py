@@ -76,6 +76,19 @@ def render_cli_outcome(status: str, data, *, as_json: bool, diagnostic: str | No
             print(f"MCP execution {terminal_text(label)}")
             processed = data["processing"]
             if processed and processed["result"] is not None:
+                if transformation := processed.get("transformation"):
+                    render_heading("Transformation")
+                    schema = transformation["schema_preserved"]
+                    if schema is True:
+                        print("Source schema: conforms")
+                    elif schema is False:
+                        print("Source schema: does not conform")
+                    else:
+                        print("Source schema: not established or not applicable")
+                    for record in transformation["records"]:
+                        print(f"{record['operation']} ({record['reason']})")
+                    if not transformation["records"]:
+                        print("Modified by data policy.")
                 render_external_result(processed["result"])
         elif status == "success":
             render_data(data["data"])

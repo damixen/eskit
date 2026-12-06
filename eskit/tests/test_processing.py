@@ -37,6 +37,7 @@ def test_order_and_nested_mutation_isolation():
     ])
     assert steps == [[1], [1], [2]]
     assert outcome.status is ProcessingStatus.ACCEPTED
+    assert outcome.modified is True
     assert outcome.data == {"values": [2]}
     assert outcome.records == ()
     outcome.data["values"].append(3)
@@ -69,6 +70,7 @@ def test_block_or_invalid_pass_discards_data_and_stops(result, status, reason):
         SimpleNamespace(process=stop), SimpleNamespace(process=unexpected),
     ])
     assert (outcome.status, outcome.reason, outcome.data) == (status, reason, None)
+    assert outcome.modified is False
 
 
 def test_exceptions_fail_closed_and_interrupts_propagate():
@@ -136,6 +138,7 @@ def test_block_or_invalid_records_discard_all_intermediate_records(stop, status,
         SimpleNamespace(process=modify), SimpleNamespace(process=lambda _: stop),
     ])
     assert (result.status, result.reason, result.data, result.records) == (status, reason, None, ())
+    assert result.modified is False
     assert "synthetic-secret" not in repr(result)
 
 
@@ -148,4 +151,11 @@ def test_pass_exception_discards_prior_records():
         SimpleNamespace(process=fail),
     ])
     assert (result.status, result.data, result.records) == (ProcessingStatus.FAILED, None, ())
+    assert result.modified is False
     assert "synthetic-secret" not in repr(result)
+
+
+def test_modify_flag_tracks_action_even_if_data_is_equal():
+    source = {"value": 1}
+    result = run_processing(source, [SimpleNamespace(process=lambda data: PassResult(PassAction.MODIFY, data))])
+    assert result.modified and result.data == source and result.records == ()

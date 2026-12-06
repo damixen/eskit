@@ -55,6 +55,7 @@ class ProcessingResult(Generic[T]):
     message: str | None = None
     data: T | None = None
     records: tuple[TransformationRecord, ...] = ()
+    modified: bool = False  # An accepted MODIFY action occurred.
 
 
 class ProcessingPass(Protocol[T]):
@@ -65,6 +66,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
     try:
         current = deepcopy(data)
         records: list[TransformationRecord] = []
+        modified = False
         for processing_pass in passes:
             result = processing_pass.process(deepcopy(current))
             if not isinstance(result, PassResult):
@@ -92,6 +94,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
             ):
                 current = deepcopy(result.replacement)
                 records.extend(TransformationRecord(record.operation, record.reason) for record in result.records)
+                modified = True
                 continue
             if (
                 result.action is PassAction.BLOCK and result.replacement is None
@@ -101,7 +104,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
                 return ProcessingResult(ProcessingStatus.BLOCKED, result.reason, result.message)
             break
         else:
-            return ProcessingResult(ProcessingStatus.ACCEPTED, data=current, records=tuple(records))
+            return ProcessingResult(ProcessingStatus.ACCEPTED, data=current, records=tuple(records), modified=modified)
     except Exception:
         return ProcessingResult(
             ProcessingStatus.FAILED, "processing_failure", "External result processing failed.",
