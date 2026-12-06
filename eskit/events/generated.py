@@ -6,6 +6,7 @@
 
 from typing import Any
 
+from eskit.data_policy import SourceRef
 from eskit.events.bus import EventBus
 from eskit.events.event import Event
 
@@ -40,11 +41,13 @@ class EventEmitter:
         self,
         type_id: int,
         data: dict[str, Any],
+        sources: tuple[SourceRef, ...],
     ) -> None:
         self._bus.emit(
             Event.create(
                 type_id=type_id,
                 data=data,
+                sources=sources,
             )
         )
 
@@ -56,6 +59,8 @@ class EventEmitter:
         tools: dict,
         client: dict,
         options: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_RUN_STARTED,
@@ -67,6 +72,7 @@ class EventEmitter:
                 "client": client,
                 "options": options,
             },
+            sources=sources,
         )
 
     def llm_prompt(
@@ -77,6 +83,8 @@ class EventEmitter:
         input_token_counts: dict,
         active_contexts: Any,
         provider_options: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_LLM_PROMPT,
@@ -88,6 +96,7 @@ class EventEmitter:
                 "active_contexts": active_contexts,
                 "provider_options": provider_options,
             },
+            sources=sources,
         )
 
     def llm_response(
@@ -95,6 +104,8 @@ class EventEmitter:
         response: Any,
         stop_reason: str,
         usage: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_LLM_RESPONSE,
@@ -103,12 +114,15 @@ class EventEmitter:
                 "stop_reason": stop_reason,
                 "usage": usage,
             },
+            sources=sources,
         )
 
     def tool_call(
         self,
         tool: str,
         arguments: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_TOOL_CALL,
@@ -116,12 +130,15 @@ class EventEmitter:
                 "tool": tool,
                 "arguments": arguments,
             },
+            sources=sources,
         )
 
     def tool_result(
         self,
         tool: str,
         result: Any,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_TOOL_RESULT,
@@ -129,39 +146,49 @@ class EventEmitter:
                 "tool": tool,
                 "result": result,
             },
+            sources=sources,
         )
 
     def user_input(
         self,
         input: str,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_USER_INPUT,
             {
                 "input": input,
             },
+            sources=sources,
         )
 
     def final_response(
         self,
         response: str,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_FINAL_RESPONSE,
             {
                 "response": response,
             },
+            sources=sources,
         )
 
     def error(
         self,
         error: str,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_ERROR,
             {
                 "error": error,
             },
+            sources=sources,
         )
 
     def function_call_started(
@@ -169,6 +196,8 @@ class EventEmitter:
         function: str,
         execution_type: str,
         arguments: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_FUNCTION_CALL_STARTED,
@@ -177,6 +206,7 @@ class EventEmitter:
                 "execution_type": execution_type,
                 "arguments": arguments,
             },
+            sources=sources,
         )
 
     def function_call_completed(
@@ -184,6 +214,8 @@ class EventEmitter:
         function: str,
         execution_type: str,
         result: Any,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_FUNCTION_CALL_COMPLETED,
@@ -192,28 +224,35 @@ class EventEmitter:
                 "execution_type": execution_type,
                 "result": result,
             },
+            sources=sources,
         )
 
     def user_input_requested(
         self,
         message: str,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_USER_INPUT_REQUESTED,
             {
                 "message": message,
             },
+            sources=sources,
         )
 
     def user_input_received(
         self,
         input: str,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_USER_INPUT_RECEIVED,
             {
                 "input": input,
             },
+            sources=sources,
         )
 
     def tool_result_projected(
@@ -223,6 +262,8 @@ class EventEmitter:
         fields: list,
         result: Any,
         projection_stats: Any,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_TOOL_RESULT_PROJECTED,
@@ -233,103 +274,131 @@ class EventEmitter:
                 "result": result,
                 "projection_stats": projection_stats,
             },
+            sources=sources,
         )
 
     def context_activation_started(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_CONTEXT_ACTIVATION_STARTED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def context_activation_completed(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_CONTEXT_ACTIVATION_COMPLETED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def context_activation_blocked(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             AI_CONTEXT_ACTIVATION_BLOCKED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_connection_started(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CONNECTION_STARTED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_connection_completed(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CONNECTION_COMPLETED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_tool_discovery_started(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_TOOL_DISCOVERY_STARTED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_tool_discovery_completed(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_TOOL_DISCOVERY_COMPLETED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_session_ended(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_SESSION_ENDED,
             {
                 "details": details,
             },
+            sources=sources,
         )
 
     def mcp_cleanup_completed(
         self,
         details: dict,
+        *,
+        sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CLEANUP_COMPLETED,
             {
                 "details": details,
             },
+            sources=sources,
         )

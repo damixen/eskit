@@ -1,7 +1,22 @@
+from dataclasses import replace
 from typing import Any
+
+from eskit.data_policy import DisclosureDestination
+from eskit.events.disclosure import EventDisclosure
 
 from eskit.events.event import Event
 from eskit.events.registry import EventRegistry
+from eskit.render.mcp import terminal_text
+
+
+def _terminal_payload(value):
+    if type(value) is str:
+        return terminal_text(value, multiline=True)
+    if type(value) is list:
+        return [_terminal_payload(item) for item in value]
+    if type(value) is dict:
+        return {terminal_text(key): _terminal_payload(item) for key, item in value.items()}
+    return value
 
 
 class AICLIListener:
@@ -11,12 +26,18 @@ class AICLIListener:
         self,
         verbose: bool = False,
         registry: EventRegistry | None = None,
+        *,
+        disclosure: EventDisclosure | None = None,
     ) -> None:
         self.verbose = verbose
         self.registry = registry or EventRegistry()
+        self.disclosure = disclosure if disclosure is not None else EventDisclosure()
 
     def __call__(self, event: Event) -> None:
-        event_type = self.registry.get_type(event.type_id)
+        destination = DisclosureDestination.CLI_TRANSCRIPT
+        event_type = self.disclosure.event_type(event, self.registry, destination)
+        if event_type is None:
+            return
 
         handlers = {
             "ai.run_started": self._run_started,
@@ -34,8 +55,24 @@ class AICLIListener:
 
         handler = handlers.get(event_type)
 
-        if handler:
+        if handler is None:
+            return
+        view = self.disclosure.disclose(event, event_type, destination)
+        if view.data is None:
+            return
+        if view.passthrough:
             handler(event)
+            return
+
+        disclosed_event = replace(event, data=_terminal_payload(view.data))
+        if event_type == "ai.llm_response":
+            self._response(disclosed_event, normalized=True)
+        else:
+            handler(disclosed_event)
+        if self.verbose and view.modified:
+            print("[trace] Event transformed")
+            for record in view.records:
+                print(f"  {record.operation.value} ({record.reason.value})")
 
     # ------------------------------------------------------------------
     # Flow
@@ -60,7 +97,7 @@ class AICLIListener:
     # LLM
     # ------------------------------------------------------------------
 
-    def _response(self, event: Event) -> None:
+    def _response(self, event: Event, *, normalized: bool = False) -> None:
         response = event.data.get("response")
 
         if response is None:
@@ -73,7 +110,7 @@ class AICLIListener:
         #
         # The tool result itself is intentionally not printed here.
         # It is internal context for the LLM.
-        response_text = getattr(response, "text", None)
+        response_text = response.get("text") if normalized else getattr(response, "text", None)
 
         if self.verbose:
             print()

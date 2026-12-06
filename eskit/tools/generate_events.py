@@ -129,16 +129,11 @@ def generate_event_method(event: dict) -> list[str]:
 
     lines = []
 
-    if parameters:
-        lines.append(f"    def {name}(")
-        lines.append("        self,")
-
-        for parameter, type_name in parameters.items():
-            lines.append(f"        {parameter}: " f"{python_type(type_name)},")
-
-        lines.append("    ) -> None:")
-    else:
-        lines.append(f"    def {name}(self) -> None:")
+    lines.append(f"    def {name}(")
+    lines.append("        self,")
+    for parameter, type_name in parameters.items():
+        lines.append(f"        {parameter}: " f"{python_type(type_name)},")
+    lines.extend(("        *,", "        sources: tuple[SourceRef, ...] = (),", "    ) -> None:"))
 
     lines.append("        self._emit(")
     lines.append(f"            {constant},")
@@ -151,6 +146,7 @@ def generate_event_method(event: dict) -> list[str]:
     else:
         lines.append("            {},")
 
+    lines.append("            sources=sources,")
     lines.append("        )")
     lines.append("")
 
@@ -167,11 +163,13 @@ def generate_emitter(registry: dict) -> list[str]:
         "        self,",
         "        type_id: int,",
         "        data: dict[str, Any],",
+        "        sources: tuple[SourceRef, ...],",
         "    ) -> None:",
         "        self._bus.emit(",
         "            Event.create(",
         "                type_id=type_id,",
         "                data=data,",
+        "                sources=sources,",
         "            )",
         "        )",
         "",
@@ -194,6 +192,7 @@ def generate(registry: dict) -> str:
         "",
         "from typing import Any",
         "",
+        "from eskit.data_policy import SourceRef",
         "from eskit.events.bus import EventBus",
         "from eskit.events.event import Event",
         "",

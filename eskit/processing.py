@@ -1,6 +1,6 @@
 """Ordered processing passes for external data."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -62,13 +62,18 @@ class ProcessingPass(Protocol[T]):
     def process(self, data: T) -> PassResult[T]: ...
 
 
-def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingResult[T]:
+def run_processing(
+    data: T,
+    passes: Iterable[ProcessingPass[T]],
+    *,
+    copy_data: Callable[[T], T] = deepcopy,
+) -> ProcessingResult[T]:
     try:
-        current = deepcopy(data)
+        current = copy_data(data)
         records: list[TransformationRecord] = []
         modified = False
         for processing_pass in passes:
-            result = processing_pass.process(deepcopy(current))
+            result = processing_pass.process(copy_data(current))
             if not isinstance(result, PassResult):
                 break
             if (
@@ -92,7 +97,7 @@ def run_processing(data: T, passes: Iterable[ProcessingPass[T]]) -> ProcessingRe
                 result.action is PassAction.MODIFY and result.replacement is not None
                 and type(result.replacement) is type(current)
             ):
-                current = deepcopy(result.replacement)
+                current = copy_data(result.replacement)
                 records.extend(TransformationRecord(record.operation, record.reason) for record in result.records)
                 modified = True
                 continue

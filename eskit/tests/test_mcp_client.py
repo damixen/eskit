@@ -507,3 +507,43 @@ def test_real_sdk_paginates_and_preserves_output_for_local_validation(monkeypatc
     assert calls == ["first", "first"]
     assert [tool.name for tool in (*first.tools, *second.tools)] == ["first", "second"]
     assert cursors == [None, "opaque"]
+
+
+def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from eskit.ai import helper
+    from eskit.cli import build_parser
+    from eskit.data_policy import DisclosureDestination, PolicyProfile, PolicyRegistry, SourceKind, SourceRef
+    from eskit.events.disclosure import EventDisclosure
+    from eskit.processing import PassAction, PassResult
+
+    seen = []
+
+    def record(data):
+        seen.append(data["details"]["server_id"])
+        return PassResult(PassAction.MODIFY, {"details": {"outcome": "fixture"}})
+
+    registry = PolicyRegistry((PolicyProfile(
+        "fixture", (SimpleNamespace(process=record),), frozenset({DisclosureDestination.TRACE}),
+    ),))
+    disclosure = EventDisclosure(
+        registry=registry, selections={SourceRef(SourceKind.MCP_SERVER, "a"): "fixture"},
+    )
+    monkeypatch.setattr(helper, "run_agent", Mock())
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"mcp_servers": {"a": {**server("a"), "context": "telemetry"}}}))
+    trace = tmp_path / "trace.jsonl"
+    args = build_parser().parse_args([
+        "ai", "Question", "--host", "test", "--config", str(config_path),
+        "--mcp-contexts", "telemetry", "--trace", "--trace-path", str(trace),
+    ])
+
+    assert args.function(args, event_disclosure=disclosure) == 0
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert seen == ["a"] * 4
+    accepted = [record for record in records if "transformation" in record]
+    assert len(accepted) == 4
+    assert all(record["data"] == {"details": {"outcome": "fixture"}} for record in accepted)
+    aggregate = next(record for record in records if record["type"] == "mcp.cleanup_completed")
+    assert aggregate["disclosure"]["reason"] == "unresolved_source" and aggregate["data"] == {}

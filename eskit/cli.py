@@ -9,6 +9,7 @@ from typing import Any
 from pathlib import Path
 from venv import logger
 from dataclasses import dataclass
+from functools import partial
 from eskit.core.host import get_current_host_name
 from eskit.version import __version__, get_git_info
 from eskit.log import configure_logging
@@ -23,7 +24,9 @@ from eskit.error import ESKitError, ConfigNotFoundError, CurrentHostNotFoundErro
 from eskit.cache.store import check_cache_version
 from eskit.command.builder import describe_parser
 from eskit.utils.input import confirm_delete
+from eskit.data_policy import SourceKind, SourceRef
 from eskit.events.bus import EventBus
+from eskit.events.disclosure import EventDisclosure, INDEPENDENT_SOURCES
 from eskit.events.ai_cli_listener import AICLIListener
 from eskit.events.generated import EventEmitter
 from eskit.ai.response import ToolCall
@@ -1015,6 +1018,9 @@ def project_tool_result(
     result: Result,
     options: AgentOptions,
     events: EventEmitter,
+    *,
+    sources: tuple[SourceRef, ...] = (),
+    disclosure: EventDisclosure | None = None,
 ) -> Result:
 
     key = resolve_projection_key(tool_call)
@@ -1029,13 +1035,15 @@ def project_tool_result(
         value=project(result.value, fields, projection_stats=projection_stats),
         projected=True,
     )
-    print("projection_stats:", projection_stats)
+    if disclosure is None or disclosure.allows_legacy_transcript(sources):
+        print("projection_stats:", projection_stats)
     events.tool_result_projected(
         tool_call.name,
         key,
         fields,
         projected_result.value,
         projection_stats.to_dict(),
+        **({"sources": sources} if sources else {}),
     )
 
     return projected_result
@@ -1047,6 +1055,8 @@ def execute_command(
     events: EventEmitter,
     context_builder,
     options: AgentOptions,
+    *,
+    disclosure: EventDisclosure | None = None,
 ):
 
     from eskit.ai.context import ActivationStatus
@@ -1066,10 +1076,14 @@ def execute_command(
 
         events.tool_call(tool_call.name, tool_call.arguments)
         ai_ret = None
+        sources = ()
         if tool_call.name == "ask_user":
             question = tool_call.arguments["question"]
             events.user_input_requested(question)
-            answer = input(question + "\n> ")
+            prompt = question + "\n> "
+            if disclosure is not None and not disclosure.allows_legacy_transcript():
+                prompt = "Input requested.\n> "
+            answer = input(prompt)
             events.user_input_received(answer)
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": answer}
             ai_ret = answer
@@ -1080,7 +1094,8 @@ def execute_command(
                 time.sleep(duration)
             else:
                 time.sleep(10)
-            events.function_call_completed("wait", "core", "waited")
+            sources = INDEPENDENT_SOURCES
+            events.function_call_completed("wait", "core", "waited", sources=sources)
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": "waited"}
             ai_ret = "waited"
         elif tool_call.name == "add_context":
@@ -1134,6 +1149,14 @@ def execute_command(
                 if getattr(parsed_args, "command", None) == "mcp":
                     raise ValueError("MCP CLI commands are unavailable to AI dispatch.")
                 eskit_ret = parsed_args.function(parsed_args)
+                # These handlers read only the host in the context they used.
+                # Other handlers may have no context or more than one source.
+                if (
+                    parsed_args.function in (cmd_cat2, cmd_show_index, cmd_repo_show2)
+                    and eskit_ret.command_context
+                    and eskit_ret.command_context.host
+                ):
+                    sources = (SourceRef(SourceKind.HOST, eskit_ret.command_context.host),)
 
                 from eskit.utils.config import project_security_context
 
@@ -1154,12 +1177,15 @@ def execute_command(
                 elif output_mode == "rendered_json":
                     eskit_ret.command_context.render.output_format = "json"
 
-            events.function_call_completed(tool_call.name, "eskit", eskit_ret)
+            events.function_call_completed(tool_call.name, "eskit", eskit_ret,
+                                           **({"sources": sources} if sources else {}))
 
             if not eskit_ret.success:
                 ai_ret = result_to_ai_response(eskit_ret)
             else:
-                eskit_ret = project_tool_result(tool_call, eskit_ret, options, events)
+                eskit_ret = project_tool_result(
+                    tool_call, eskit_ret, options, events, sources=sources, disclosure=disclosure,
+                )
                 if output_mode == "rendered" or output_mode == "rendered_json":
                     from eskit.render.renderer import render_result_to_string
 
@@ -1173,7 +1199,7 @@ def execute_command(
                 else:
                     ai_ret = result_to_ai_response(eskit_ret)
 
-        events.tool_result(tool_call.name, ai_ret)
+        events.tool_result(tool_call.name, ai_ret, **({"sources": sources} if sources else {}))
 
         return ai_ret
 
@@ -1204,7 +1230,7 @@ def resolve_tool_call_projections(args, views):
     return projections
 
 
-def cmd_ai(args):
+def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None):
     from contextlib import nullcontext
 
     from eskit.ai.context import ActivationStatus, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
@@ -1225,17 +1251,25 @@ def cmd_ai(args):
 
     registry = EventRegistry()
     bus = EventBus()
-    bus.subscribe(AICLIListener(verbose=args.verbose, registry=registry))
+    disclosure = event_disclosure if event_disclosure is not None else EventDisclosure()
+    bus.subscribe(AICLIListener(verbose=args.verbose, registry=registry, disclosure=disclosure))
     if args.trace:
         bus.subscribe(AITracer(
-            bus.flow_id, Path(args.trace_path) if args.trace_path else None, registry=registry,
+            bus.flow_id, Path(args.trace_path) if args.trace_path else None, registry=registry, disclosure=disclosure,
         ))
     events = EventEmitter(bus)
 
     command_ir = describe_parser(build_parser())
 
     def observe(event, data):
-        getattr(events, event.replace(".", "_"))(data)
+        emit = getattr(events, event.replace(".", "_"))
+        if event in {
+            "mcp.connection_started", "mcp.connection_completed",
+            "mcp.tool_discovery_started", "mcp.tool_discovery_completed",
+        } and data.get("server_id") in mcp_servers:
+            emit(data, sources=(SourceRef(SourceKind.MCP_SERVER, data["server_id"]),))
+        else:
+            emit(data)
         if event == "mcp.tool_discovery_completed" and data["missing_includes"]:
             logger.warning(
                 "MCP server %r did not return requested tools: %r",
@@ -1267,7 +1301,7 @@ def cmd_ai(args):
                         f"MCP context {context!r} failed to activate: {outcome.message}",
                         reason=outcome.reason,
                     )
-            return _run_ai_session(args, app_context, command_ir, builder, events)
+            return _run_ai_session(args, app_context, command_ir, builder, events, disclosure=disclosure)
     except MCPClientError as error:
         logger.error("%s", error)
         events.error(str(error))
@@ -1285,7 +1319,7 @@ def cmd_ai(args):
         raise
 
 
-def _run_ai_session(args, app_context, command_ir, builder, event_emitter):
+def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, disclosure):
     from eskit.ai.tool import tools_to_json
 
     compiled = builder.get_context()
@@ -1346,7 +1380,7 @@ def _run_ai_session(args, app_context, command_ir, builder, event_emitter):
         question=args.question,
         model=args.model,
         context_builder=builder,
-        executor=execute_command,
+        executor=partial(execute_command, disclosure=disclosure),
         events=event_emitter,
         options=options,
     )
