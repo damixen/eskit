@@ -1,10 +1,12 @@
 """Native operator commands for configured MCP servers."""
 
-from contextlib import contextmanager
+from argparse import ArgumentParser
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 import json
 import logging
 import math
+from pathlib import Path
 import sys
 
 from eskit.command.builder import set_cli_only
@@ -12,12 +14,15 @@ from eskit.data_policy import SourceKind, SourceRef
 from eskit.events.bus import EventBus
 from eskit.events.generated import EventEmitter
 from eskit.exit_code import ExitCode
-from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
+from eskit.tool_lifecycle import ToolLifecycle
 
 
 def add_mcp_commands(subparsers, *, default_config: str) -> None:
     group = set_cli_only(subparsers.add_parser("mcp", help="Inspect or invoke configured MCP tools."))
     commands = group.add_subparsers(dest="mcp_command", required=True)
+    trace_options = ArgumentParser(add_help=False)
+    trace_options.add_argument("--trace", action="store_true", help="Write a JSONL trace of instrumented operations.")
+    trace_options.add_argument("--trace-path", help="Trace file path when --trace is enabled.")
     for command, help_text in (
         ("list", "List servers from local configuration."),
         ("status", "Check connectivity and protocol negotiation."),
@@ -25,11 +30,16 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
         ("show", "Show a selected tool's registered contract."),
         ("call", "Validate, confirm and invoke a selected tool."),
     ):
-        parser = commands.add_parser(command, help=help_text, description=help_text)
+        parser = commands.add_parser(
+            command, help=help_text, description=help_text,
+            parents=[] if command == "list" else [trace_options],
+        )
         parser.set_defaults(function=cmd_mcp)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
         parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
-        if command != "list":
+        if command == "list":
+            parser.set_defaults(trace=False, trace_path=None)
+        else:
             parser.add_argument("server", help="Configured server ID.")
         if command in ("show", "call"):
             parser.add_argument("tool", help="Exact original remote tool name.")
@@ -200,10 +210,8 @@ def _suppress_sdk_details():
             logger.setLevel(level)
 
 
-def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventEmitter):
+def _prepare(args, policy_registry):
     from eskit.ai.context import NATIVE_CONTEXTS
-    from eskit.clients.mcp_client import MCPClientError
-    from eskit.clients.mcp_client_manager import MCPClientManager
     from eskit.data_policy import PolicyRegistry
     from eskit.error import ConfigError
     from eskit.utils.config import data_policy_selections, load_config, parse_mcp_servers
@@ -213,7 +221,7 @@ def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventE
         try:
             submitted = _arguments(args.args)
         except (ValueError, UnicodeError, RecursionError):
-            return _failure("invalid_arguments_json", "Supply a JSON object with unique keys and finite values.")
+            return None, _failure("invalid_arguments_json", "Supply a JSON object with unique keys and finite values.")
 
     try:
         registry = policy_registry if policy_registry is not None else PolicyRegistry()
@@ -221,9 +229,16 @@ def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventE
         servers = parse_mcp_servers(config, NATIVE_CONTEXTS, policy_registry=registry)
         selections = data_policy_selections(config, registry)
     except ConfigError as error:
-        return _failure("invalid_config", str(error))
+        return None, _failure("invalid_config", str(error))
     except (OSError, ValueError):
-        return _failure("invalid_config", "ESKit configuration could not be read as JSON.")
+        return None, _failure("invalid_config", "ESKit configuration could not be read as JSON.")
+
+    return (submitted, registry, servers, selections), None
+
+
+def _run(args, submitted, registry, servers, selections, *, lifecycle: ToolLifecycle, events: EventEmitter):
+    from eskit.clients.mcp_client import MCPClientError
+    from eskit.clients.mcp_client_manager import MCPClientManager
 
     if args.mcp_command == "list":
         return ExitCode.SUCCESS, {"data": [
@@ -255,28 +270,48 @@ def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventE
     return result
 
 
-def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitCode:
+def _render_outcome(code: ExitCode, payload: dict, diagnostic: str | None, *, as_json: bool) -> ExitCode:
     from eskit.render.mcp import render_cli_outcome
 
-    lifecycle = ToolLifecycle(implementation="mcp")
-    events = EventEmitter(bus if args.mcp_command == "call" else None, isolate_listener_errors=True)
-    events.tool_call_started(call_id=lifecycle.call_id, implementation=lifecycle.implementation)
-    code, payload, diagnostic = _run(args, policy_registry=policy_registry, lifecycle=lifecycle, events=events)
     status = {ExitCode.SUCCESS: "success", ExitCode.FAILURE: "failure", ExitCode.CANCELED: "canceled"}[code]
-    execution = payload.get("execution") or {}
-    processing = payload.get("processing") or {}
-    events.tool_call_completed(
-        call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
-        implementation=lifecycle.implementation,
-        exit_class=status, preflight_reason=payload.get("reason"), execution_status=execution.get("status"),
-        processing_status=processing.get("status"), processing_reason=processing.get("reason"),
-        cleanup_reason=execution.get("cleanup_reason"),
-        manager_cleanup_reason=payload.get("cleanup_reason"), duration_ms=elapsed_ms(lifecycle.started),
-        sources=lifecycle.sources,
-    )
-    full_payload = {"status": status, **payload}
-    render_cli_outcome(
-        status, full_payload,
-        as_json=args.json, diagnostic=diagnostic,
-    )
+    render_cli_outcome(status, {"status": status, **payload}, as_json=as_json, diagnostic=diagnostic)
     return code
+
+
+def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitCode:
+    prepared, failure = _prepare(args, policy_registry)
+    if failure is not None:
+        return _render_outcome(*failure, as_json=args.json)
+
+    submitted, policies, servers, selections = prepared
+    tracer = None
+    if args.trace:
+        from eskit.events.ai_tracer import AITracer
+        from eskit.events.disclosure import EventDisclosure
+        from eskit.events.registry import EventRegistry
+
+        if bus is None:
+            bus = EventBus()
+        try:
+            tracer = AITracer(
+                bus.flow_id, Path(args.trace_path) if args.trace_path else None,
+                registry=EventRegistry(),
+                disclosure=EventDisclosure(registry=policies, selections=selections),
+            )
+        except Exception:
+            with suppress(OSError, ValueError):
+                print("MCP trace initialization failed. Tracing disabled.", file=sys.stderr)
+        else:
+            bus.subscribe(tracer)
+
+    events = EventEmitter(bus, isolate_listener_errors=True)
+    try:
+        outcome = _run(
+            args, submitted, policies, servers, selections,
+            lifecycle=ToolLifecycle(implementation="mcp"), events=events,
+        )
+    finally:
+        if tracer is not None:
+            bus.unsubscribe(tracer)
+
+    return _render_outcome(*outcome, as_json=args.json)

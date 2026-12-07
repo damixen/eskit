@@ -131,14 +131,13 @@ def test_early_rejection_correlation_provenance_and_no_invocation(tmp_path, monk
         assert cli(path, lambda *event: rows.append(event), **kw) == ExitCode.FAILURE
     assert json.loads(capsys.readouterr().out)["reason"] == reason
     assert wire.calls == []
-    tool_rows = [row for row in rows if row[0].startswith("tool.")]
-    assert [row[0] for row in tool_rows] == ["tool.call_started", "tool.call_completed"]
-    assert len({details["call_id"] for _, details, _ in rows}) == 1
-    assert tool_rows[1][1]["preflight_reason"] == reason and tool_rows[1][1]["tool_name"] is None
-    source = (SourceRef(SourceKind.MCP_SERVER, ID),) if mode in {"disabled", "tool", "discovery"} else ()
-    assert tool_rows[1][2] == source
-    assert tool_rows[1][1]["execution_status"] is None
-    assert all(fields["implementation"] == "mcp" for _, fields, _ in tool_rows)
+    assert not any(name.startswith("tool.") for name, _, _ in rows)
+    if mode == "tool":
+        discovery = [row for row in rows if row[0].startswith("mcp.tool_discovery_")]
+        assert len(discovery) == 2
+        assert all(sources == (SourceRef(SourceKind.MCP_SERVER, ID),) for _, _, sources in discovery)
+    if rows:
+        assert len({details["call_id"] for _, details, _ in rows}) == 1
     assert CANARY not in repr(rows)
 
 
@@ -165,11 +164,11 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
     assert [event.sequence_id for event in rows] == list(range(1, len(rows) + 1))
     names = [registry.get_type(event.type_id) for event in rows]
     assert names == [
-        "tool.call_started", "mcp.tool_discovery_started", "mcp.connection_started",
+        "mcp.tool_discovery_started", "mcp.connection_started",
         "mcp.connection_completed", "mcp.tool_discovery_completed",
         "tool.invocation_started", "tool.invocation_completed",
         "tool.processing_started", "tool.processing_completed",
-        "tool.processing_started", "tool.processing_completed", "mcp.cleanup_completed", "tool.call_completed",
+        "tool.processing_started", "tool.processing_completed", "mcp.cleanup_completed",
     ]
     details = [event.data for event in rows]
     assert len({info["call_id"] for info in details}) == 1
@@ -179,23 +178,22 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
     assert completed["arguments"] == {"value": "requested value"}
     assert details[names.index("tool.invocation_started")]["execution_mode"] == completed["execution_mode"] == "sync"
     assert completed["invocation_attempts"] == completed["permitted_requests"] == 1
-    assert completed["status"] == details[-1]["execution_status"] == "success"
-    assert completed["failure_stage"] is None and details[-1]["preflight_reason"] is None
+    assert completed["status"] == "success"
+    assert completed["failure_stage"] is None
     assert completed["duration_ms"] >= completed["client_duration_ms"] >= 0
-    assert details[-1]["processing_status"] == "accepted"
     stages = [event for event, name in zip(rows, names) if name == "tool.processing_completed"]
     assert [(event.data["stage"], event.data["destination"]) for event in stages] == [
         ("post_invocation", None), ("pre_disclosure", "cli_result"),
     ]
     for stage in stages:
-        assert stage.sources == rows[-1].sources
+        assert stage.sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
         assert stage.data["status"] == "accepted" and stage.data["reason"] is None
         assert stage.data["modified"] is False and stage.data["transformation_records"] == []
         assert stage.data["input_content_count"] == stage.data["output_content_count"] == 1
         assert stage.data["input_has_structured_content"] is stage.data["output_has_structured_content"]
     assert all(info["duration_ms"] >= 0 for info in details if "duration_ms" in info)
-    assert rows[0].sources == rows[-2].sources == ()
-    assert rows[-1].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
+    assert rows[-1].sources == ()
+    assert rows[0].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
     assert CANARY not in json.dumps(details)
 
 
@@ -254,9 +252,12 @@ def test_invocation_and_final_status_are_distinct(tmp_path, monkeypatch, capsys,
     with wire.manager(monkeypatch):
         assert cli(config_path(tmp_path, **settings), lambda *event: rows.append(event), policies=policies) == ExitCode.FAILURE
     outcome = [data for name, data, _ in rows if name == "tool.invocation_completed"][0]
-    final = rows[-1][1]
-    assert outcome["status"] == final["execution_status"] == execution
-    assert final["processing_status"] == processing and final["processing_reason"] == reason
+    final = json.loads(capsys.readouterr().out)
+    assert outcome["status"] == final["execution"]["status"] == execution
+    if processing is None:
+        assert final["processing"] is None
+    else:
+        assert final["processing"]["status"] == processing and final["processing"]["reason"] == reason
     assert outcome["invocation_attempts"] == outcome["permitted_requests"] == len(wire.calls) == 1
     assert outcome.get("protocol_error_code") == (-32021 if case == "protocol" else None)
     stages = [(data["stage"], data["status"], data["reason"]) for name, data, _ in rows
@@ -433,7 +434,7 @@ def test_process_interrupt_propagates_without_a_fabricated_completion(tmp_path, 
         cli(config_path(tmp_path), lambda *event: rows.append(event))
     assert wire.calls == []
     assert [name for name, _, _ in rows if name.startswith("tool.")] == [
-        "tool.call_started", "tool.invocation_started", "tool.confirmation_started",
+        "tool.invocation_started", "tool.confirmation_started",
     ]
 
 
@@ -461,7 +462,7 @@ def test_invocation_interrupt_leaves_started_without_completion(tmp_path, monkey
     interrupt.assert_called_once()
     assert wire.calls == []
     assert [name for name, _, _ in rows if name.startswith("tool.invocation_")] == ["tool.invocation_started"]
-    assert all(name != "tool.call_completed" for name, _, _ in rows)
+    assert not any(name.startswith("tool.processing_") for name, _, _ in rows)
 
 
 def test_invocation_timing_and_result_include_guard_invalidation(monkeypatch):
@@ -517,16 +518,6 @@ def test_invocation_timing_and_result_include_guard_invalidation(monkeypatch):
     assert completed["permitted_requests"] == result.permitted_requests == 1
     assert completed["guard_rejected"] is result.guard_rejected is True
     assert completed["cleanup_reason"] == result.cleanup_reason == "client_cleanup_failed"
-
-
-def test_distinct_early_calls_have_distinct_correlation_ids(tmp_path, capsys):
-    rows = []
-    for _ in range(2):
-        assert cli(tmp_path / "unused", lambda *row: rows.append(row), arguments=CANARY) == ExitCode.FAILURE
-    assert len(rows) == 4
-    assert rows[0][1]["call_id"] == rows[1][1]["call_id"]
-    assert rows[2][1]["call_id"] == rows[3][1]["call_id"]
-    assert rows[0][1]["call_id"] != rows[2][1]["call_id"]
 
 
 def test_argument_snapshots_are_detached_and_subject_to_trace_policy():
@@ -628,14 +619,14 @@ def test_invocation_rejection_retains_constraint_and_classified_authorization_on
         arguments = '{"' + CANARY + '":"value"}' if expected_path == ["*"] else '{"value":"value"}'
         assert cli(config_path(tmp_path), lambda *row: rows.append(row), arguments=arguments) == ExitCode.FAILURE
     assert [name for name, _, _ in rows if name.startswith("tool.")] == [
-        "tool.call_started", "tool.invocation_started", "tool.invocation_completed", "tool.call_completed",
+        "tool.invocation_started", "tool.invocation_completed",
     ]
     rejected = next(data for name, data, _ in rows if name == "tool.invocation_completed")
     execution = json.loads(capsys.readouterr().out)["execution"]
     assert rejected["failure_stage"] == phase and rejected["status"] == execution["status"]
     assert rejected["reason"] == execution["reason"]
     assert rejected["invocation_attempts"] == rejected["permitted_requests"] == 0
-    assert rejected["client_duration_ms"] is None and rows[-1][1]["preflight_reason"] is None
+    assert rejected["client_duration_ms"] is None
     if expected_path is not None:
         assert rejected["constraint"] == "type" and rejected["field_path"] == expected_path
     else:
@@ -656,19 +647,20 @@ def test_cleanup_failure_follows_successful_tool_execution(tmp_path, monkeypatch
     with wire.manager(monkeypatch):
         assert cli(config_path(tmp_path, pre_confirmed=["echo"]), lambda *row: rows.append(row)) == ExitCode.FAILURE
     assert json.loads(capsys.readouterr().out)["cleanup_reason"] == "client_cleanup_failed"
-    assert rows[-2][0] == "mcp.cleanup_completed" and rows[-2][1]["outcome"] == "failed"
-    assert rows[-1][0] == "tool.call_completed"
-    assert rows[-1][1]["manager_cleanup_reason"] == "client_cleanup_failed"
-    assert rows[-1][1]["execution_status"] == "success"
+    assert rows[-1][0] == "mcp.cleanup_completed" and rows[-1][1]["outcome"] == "failed"
+    execution = next(data for name, data, _ in rows if name == "tool.invocation_completed")
+    assert execution["status"] == "success"
     assert len(wire.calls) == 1
 
 
-def test_observer_interrupt_is_not_swallowed(tmp_path):
+def test_observer_interrupt_is_not_swallowed(tmp_path, monkeypatch):
     def interrupt(*args):
         raise KeyboardInterrupt
 
-    with pytest.raises(KeyboardInterrupt):
-        cli(tmp_path / "unread", interrupt, arguments=CANARY)
+    wire = Wire()
+    with wire.manager(monkeypatch), pytest.raises(KeyboardInterrupt):
+        cli(config_path(tmp_path), interrupt)
+    assert not wire.calls
 
 
 def test_unobserved_cli_calls_track_one_lifecycle_across_layers(tmp_path, monkeypatch, capsys):
@@ -694,17 +686,13 @@ def test_unobserved_cli_calls_track_one_lifecycle_across_layers(tmp_path, monkey
     with wire.manager(monkeypatch):
         assert cli(path, None) == ExitCode.SUCCESS
         assert cli(path, None) == ExitCode.SUCCESS
-    assert len(lifecycles) == 2
+    assert len({lifecycle.call_id for lifecycle in lifecycles}) == len(lifecycles) == 2
     assert {data["call_id"] for data in seen} == {lifecycle.call_id for lifecycle in lifecycles}
     for lifecycle in lifecycles:
         call = [data for data in seen if data["call_id"] == lifecycle.call_id]
-        assert call[0] == {
-            "call_id": lifecycle.call_id, "server_id": None, "tool_name": None, "implementation": "mcp",
-        }
-        assert call[-1]["exit_class"] == "success"
-        assert call[-1]["server_id"] == ID and call[-1]["tool_name"] == "echo"
         invocation = next(fields for fields in call if "permitted_requests" in fields)
         assert invocation["server_id"] == ID and invocation["tool_name"] == "echo"
+        assert invocation["implementation"] == lifecycle.implementation == "mcp"
         assert invocation["duration_ms"] >= 0
     assert len(wire.calls) == 2
     output = capsys.readouterr()

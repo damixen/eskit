@@ -17,6 +17,9 @@ class EventBus:
     def subscribe(self, listener: EventListener) -> None:
         self._listeners.append(listener)
 
+    def unsubscribe(self, listener: EventListener) -> None:
+        self._listeners.remove(listener)
+
     def emit(self, event: Event) -> None:
         event = replace(
             event,
