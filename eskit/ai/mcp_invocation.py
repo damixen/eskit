@@ -6,7 +6,9 @@ from eskit.ai.external_result import ExternalProcessingResult
 from eskit.ai.mcp_disclosure import TransformationMetadata, disclose_mcp_result
 from eskit.ai.mcp_execution import MCPExecutionResult, execute_mcp_tool
 from eskit.ai.mcp_result import process_mcp_execution_result
+from eskit.events.generated import EventEmitter
 from eskit.processing import ProcessingStatus
+from eskit.tool_lifecycle import ToolLifecycle
 
 
 @dataclass(frozen=True)
@@ -18,8 +20,12 @@ class ProcessedMCPInvocation:
 
 def execute_and_process_mcp_tool(
     context, servers, manager, tool_name, arguments, *, confirm, disclosure_registry=None, disclosure_selections=None,
+    lifecycle: ToolLifecycle | None = None,
+    events: EventEmitter | None = None,
 ):
-    execution = execute_mcp_tool(context, servers, manager, tool_name, arguments, confirm=confirm)
+    if lifecycle is None:
+        lifecycle = ToolLifecycle()
+    execution = execute_mcp_tool(context, servers, manager, tool_name, arguments, confirm=confirm, lifecycle=lifecycle, events=events)
     processing = process_mcp_execution_result(execution, context, servers, tool_name)
     execution = replace(execution, raw_result=None)
     if processing is None or processing.status is not ProcessingStatus.ACCEPTED:

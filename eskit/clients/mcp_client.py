@@ -1,6 +1,6 @@
 """Blocking Streamable HTTP client for a single synchronous owner."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 import errno
 import json
 import socket
@@ -16,10 +16,11 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome
+from eskit.data_policy import SourceKind, SourceRef
 from eskit.error import ESKitError
+from eskit.events.generated import EventEmitter
 
 
-MCPObserver = Callable[[str, dict], None]
 _RETRYABLE = {"connect_timeout", "connection_unavailable", "service_unavailable"}
 _CLEANUP_SECONDS = 5.0
 _TRANSIENT_ERRNOS = {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.ENETUNREACH}
@@ -141,33 +142,47 @@ class MCPClient:
         if teardown.cancel_called:
             raise MCPClientError("MCP client cleanup timed out.", reason="cleanup_timeout")
 
-    def connect(self, *, observe: MCPObserver | None = None):
-        if self.is_connected:
-            return self
-        for attempt in (1, 2):
-            started = monotonic()
-            if observe:
-                observe("mcp.connection_started", {"attempt": attempt})
-            reason = "interrupted"
-            try:
-                self._connect_once()
-                reason = "connected"
+    def connect(self, *, events: EventEmitter | None = None, call_id: str | None = None):
+        events = events if events is not None else EventEmitter()
+        sources = (SourceRef(SourceKind.MCP_SERVER, self._server_id),) if self._server_id is not None else ()
+        events.mcp_connection_started(server_id=self._server_id, call_id=call_id, sources=sources)
+        started = monotonic()
+        attempts = 0
+        outcome = "interrupted"
+        reason = None
+        try:
+            if self.is_connected:
+                outcome = "already_connected"
                 return self
-            except MCPClientError as error:
-                reason = error.reason
-                if attempt == 2 or reason not in _RETRYABLE or getattr(error, "__notes__", ()):
+            for attempts in (1, 2):
+                try:
+                    self._connect_once()
+                except MCPClientError as error:
+                    if attempts == 2 or error.reason not in _RETRYABLE or getattr(error, "__notes__", ()):
+                        outcome, reason = "failed", error.reason
+                        raise
+                    delay_ms = 1000
+                    # A strict listener failure is outside the connection attempt.
+                    outcome = None
+                    events.mcp_connection_retry(
+                        failed_attempt=attempts, reason=error.reason, delay_ms=delay_ms,
+                        server_id=self._server_id, call_id=call_id, sources=sources,
+                    )
+                    outcome = "interrupted"
+                except Exception:
+                    outcome, reason = "failed", "unexpected_error"
                     raise
-            except Exception:
-                reason = "unexpected_error"
-                raise
-            finally:
-                if observe:
-                    observe("mcp.connection_completed", {
-                        "attempt": attempt,
-                        "outcome": reason,
-                        "duration_ms": int((monotonic() - started) * 1000),
-                    })
-            sleep(1.0)
+                else:
+                    outcome = "connected"
+                    return self
+                sleep(delay_ms / 1000)
+        finally:
+            if outcome is not None:
+                events.mcp_connection_completed(
+                    outcome=outcome, reason=reason, is_connected=self.is_connected, attempts=attempts,
+                    duration_ms=int((monotonic() - started) * 1000),
+                    server_id=self._server_id, call_id=call_id, sources=sources,
+                )
 
     def _connect_once(self):
         self._guard = InvocationGuard(self._url, self._server_id, protected_values=self._headers.values())

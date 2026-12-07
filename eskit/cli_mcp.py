@@ -8,7 +8,11 @@ import math
 import sys
 
 from eskit.command.builder import set_cli_only
+from eskit.data_policy import SourceKind, SourceRef
+from eskit.events.bus import EventBus
+from eskit.events.generated import EventEmitter
 from eskit.exit_code import ExitCode
+from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
 
 
 def add_mcp_commands(subparsers, *, default_config: str) -> None:
@@ -62,11 +66,11 @@ def _arguments(source: str) -> dict:
     return value
 
 
-def _registered(manager, server_id, server):
+def _registered(manager, server_id, server, *, events: EventEmitter, call_id: str | None):
     from eskit.ai.context import ContextToolBuilder, NativeContextLoader
     from eskit.ai.mcp_context import MCPContextLoader
 
-    loader = MCPContextLoader({server_id: server}, manager)
+    loader = MCPContextLoader({server_id: server}, manager, events=events, call_id=call_id)
     builder = ContextToolBuilder(NativeContextLoader({"commands": {}}), [loader])
     activation = builder.add_context(server["context"])
     return builder.get_context(), activation
@@ -127,7 +131,9 @@ def _call_outcome(invocation):
     }, diagnostic
 
 
-def _run_remote(args, servers, manager, submitted, *, policy_registry, selections):
+def _run_remote(
+    args, servers, manager, submitted, *, policy_registry, selections, lifecycle: ToolLifecycle, events: EventEmitter,
+):
     from eskit.ai.context import ActivationStatus
 
     if args.mcp_command == "status":
@@ -136,7 +142,10 @@ def _run_remote(args, servers, manager, submitted, *, policy_registry, selection
             "server": args.server, "connected": True, "protocol_version": client.protocol_version,
         }}, None
 
-    snapshot, activation = _registered(manager, args.server, servers[args.server])
+    call_id = lifecycle.call_id if args.mcp_command == "call" else None
+    snapshot, activation = _registered(
+        manager, args.server, servers[args.server], events=events, call_id=call_id,
+    )
     if activation.status is not ActivationStatus.LOADED:
         return _failure(activation.reason or "discovery_failed", activation.message or "MCP discovery failed.")
 
@@ -159,10 +168,11 @@ def _run_remote(args, servers, manager, submitted, *, policy_registry, selection
     from eskit.ai.mcp_confirmation import confirm_mcp_invocation
     from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
 
+    lifecycle.tool_name = snapshot.bindings[generated].remote_tool_name
     invocation = execute_and_process_mcp_tool(
         snapshot, servers, manager, generated, submitted,
         confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
-        disclosure_registry=policy_registry, disclosure_selections=selections,
+        disclosure_registry=policy_registry, disclosure_selections=selections, lifecycle=lifecycle, events=events,
     )
     if args.mcp_debug and invocation.execution.diagnostic is not None:
         from eskit.render.mcp import render_response_diagnostic
@@ -190,7 +200,7 @@ def _suppress_sdk_details():
             logger.setLevel(level)
 
 
-def _run(args, *, policy_registry=None):
+def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventEmitter):
     from eskit.ai.context import NATIVE_CONTEXTS
     from eskit.clients.mcp_client import MCPClientError
     from eskit.clients.mcp_client_manager import MCPClientManager
@@ -222,13 +232,18 @@ def _run(args, *, policy_registry=None):
         ]}, None
     if args.server not in servers:
         return _failure("unknown_server", "The requested MCP server is not configured.")
+    lifecycle.source = SourceRef(SourceKind.MCP_SERVER, args.server)
     if not servers[args.server]["enabled"]:
         return _failure("disabled_server", "The requested MCP server is disabled.")
 
     result = None
+    call_id = lifecycle.call_id if args.mcp_command == "call" else None
     try:
-        with _suppress_sdk_details(), MCPClientManager(servers) as manager:
-            result = _run_remote(args, servers, manager, submitted, policy_registry=registry, selections=selections)
+        with _suppress_sdk_details(), MCPClientManager(servers, events=events, call_id=call_id) as manager:
+            result = _run_remote(
+                args, servers, manager, submitted, policy_registry=registry, selections=selections,
+                lifecycle=lifecycle, events=events,
+            )
     except MCPClientError as error:
         if result is None:
             return _failure(error.reason, str(error))
@@ -240,11 +255,24 @@ def _run(args, *, policy_registry=None):
     return result
 
 
-def cmd_mcp(args, *, policy_registry=None) -> ExitCode:
+def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitCode:
     from eskit.render.mcp import render_cli_outcome
 
-    code, payload, diagnostic = _run(args, policy_registry=policy_registry)
+    lifecycle = ToolLifecycle()
+    events = EventEmitter(bus if args.mcp_command == "call" else None, isolate_listener_errors=True)
+    events.tool_call_started(call_id=lifecycle.call_id, implementation="mcp")
+    code, payload, diagnostic = _run(args, policy_registry=policy_registry, lifecycle=lifecycle, events=events)
     status = {ExitCode.SUCCESS: "success", ExitCode.FAILURE: "failure", ExitCode.CANCELED: "canceled"}[code]
+    execution = payload.get("execution") or {}
+    processing = payload.get("processing") or {}
+    events.tool_call_completed(
+        call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        exit_class=status, preflight_reason=payload.get("reason"), execution_status=execution.get("status"),
+        processing_status=processing.get("status"), processing_reason=processing.get("reason"),
+        cleanup_reason=execution.get("cleanup_reason"),
+        manager_cleanup_reason=payload.get("cleanup_reason"), duration_ms=elapsed_ms(lifecycle.started),
+        sources=lifecycle.sources,
+    )
     full_payload = {"status": status, **payload}
     render_cli_outcome(
         status, full_payload,

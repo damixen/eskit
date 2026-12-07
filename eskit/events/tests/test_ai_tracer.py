@@ -76,23 +76,35 @@ def test_mcp_event_names_keep_their_existing_trace_ids(tmp_path):
     bus = EventBus()
     bus.subscribe(AITracer(bus.flow_id, path=path))
     emitter = EventEmitter(bus)
-    expected = {
-        1014: ("ai.context_activation_started", emitter.context_activation_started),
-        1015: ("ai.context_activation_completed", emitter.context_activation_completed),
-        1016: ("ai.context_activation_blocked", emitter.context_activation_blocked),
-        1017: ("mcp.connection_started", emitter.mcp_connection_started),
-        1018: ("mcp.connection_completed", emitter.mcp_connection_completed),
-        1019: ("mcp.tool_discovery_started", emitter.mcp_tool_discovery_started),
-        1020: ("mcp.tool_discovery_completed", emitter.mcp_tool_discovery_completed),
-        1021: ("mcp.session_ended", emitter.mcp_session_ended),
-        1022: ("mcp.cleanup_completed", emitter.mcp_cleanup_completed),
-    }
     details = {"example": "preserved"}
-    for _, emit in expected.values():
-        emit(details)
+    emitter.context_activation_started(details)
+    emitter.context_activation_completed(details)
+    emitter.context_activation_blocked(details)
+    emitter.mcp_connection_started()
+    emitter.mcp_connection_completed(attempts=1, outcome="connected", is_connected=True, duration_ms=5)
+    emitter.mcp_tool_discovery_started(server_id="fixture", max_tools=12)
+    emitter.mcp_tool_discovery_completed(
+        server_id="fixture", pages=1, received=2, evaluated=2, selected=1, exclusions=1, max_tools=12,
+        missing_includes=["missing"], termination="catalog_exhausted", duration_ms=6,
+    )
+    emitter.mcp_session_ended(outcome="interrupted")
+    emitter.mcp_cleanup_completed(outcome="closed", clients=1)
 
     records = [json.loads(line) for line in path.read_text().splitlines()]
-    assert [(event["type_id"], event["type"]) for event in records] == [
-        (event_id, name) for event_id, (name, _) in expected.items()
+    assert [(event["type_id"], event["type"]) for event in records] == list(enumerate((
+        "ai.context_activation_started", "ai.context_activation_completed", "ai.context_activation_blocked",
+        "mcp.connection_started", "mcp.connection_completed", "mcp.tool_discovery_started",
+        "mcp.tool_discovery_completed", "mcp.session_ended", "mcp.cleanup_completed",
+    ), start=1014))
+    assert all(record["data"] == {"details": details} for record in records[:3])
+    assert [record["data"] for record in records[3:]] == [
+        {"server_id": None, "call_id": None},
+        {"attempts": 1, "outcome": "connected", "reason": None, "is_connected": True,
+         "duration_ms": 5, "server_id": None, "call_id": None},
+        {"server_id": "fixture", "call_id": None, "max_tools": 12},
+        {"server_id": "fixture", "call_id": None, "pages": 1, "received": 2, "evaluated": 2,
+         "selected": 1, "exclusions": 1, "max_tools": 12, "missing_includes": ["missing"],
+         "termination": "catalog_exhausted", "duration_ms": 6},
+        {"outcome": "interrupted"},
+        {"outcome": "closed", "clients": 1, "call_id": None},
     ]
-    assert all(record["data"] == {"details": details} for record in records)

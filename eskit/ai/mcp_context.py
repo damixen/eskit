@@ -1,5 +1,6 @@
 """Discovery-backed MCP context preparation for internal activation and exports."""
 
+from collections.abc import Callable
 from copy import deepcopy
 import re
 from typing import cast
@@ -16,10 +17,11 @@ from eskit.ai.context import (
     PreparedContext,
 )
 from eskit.ai.tool import ToolDefinition
-from eskit.clients.mcp_client import MCPClientError, MCPObserver
+from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_client_manager import MCPClientManager
 from eskit.clients.mcp_discovery import discover_mcp_tools
 from eskit.config.types import MCPServerConfig
+from eskit.events.generated import EventEmitter
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -31,14 +33,18 @@ class MCPContextLoader:
         servers: dict[str, MCPServerConfig],
         manager: MCPClientManager,
         *,
-        observe: MCPObserver | None = None,
+        events: EventEmitter | None = None,
+        call_id: str | None = None,
+        warn_missing_includes: Callable[[str, list[str]], None] | None = None,
     ):
         self._servers = {key: server for key, server in servers.items() if server.get("enabled", True)}
         self._owners = {server["context"]: key for key, server in self._servers.items()}
         if len(self._owners) != len(self._servers):
             raise ValueError("Duplicate MCP context ownership.")
         self._manager = manager
-        self._observe = observe
+        self._events = events
+        self._call_id = call_id
+        self._warn_missing_includes = warn_missing_includes
         overview = {
             key: {
                 "description": server["description"],
@@ -65,7 +71,8 @@ class MCPContextLoader:
         server_id = self._owners[context]
         try:
             discovered = discover_mcp_tools(
-                self._manager, server_id, self._servers[server_id], observe=self._observe,
+                self._manager, server_id, self._servers[server_id], events=self._events,
+                call_id=self._call_id, warn_missing_includes=self._warn_missing_includes,
             )
         except MCPClientError as failure:
             # The client exposes only sanitized diagnostics.

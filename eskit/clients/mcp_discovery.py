@@ -1,14 +1,17 @@
 """Bounded discovery over a borrowed MCP client manager."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
 
 from mcp.types import Tool
 
-from eskit.clients.mcp_client import MCPClientError, MCPObserver
+from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_client_manager import MCPClientManager
 from eskit.clients.mcp_invocation import CatalogToken
 from eskit.config.types import MCPServerConfig
+from eskit.data_policy import SourceKind, SourceRef
+from eskit.events.generated import EventEmitter
 
 
 _PAGE_LIMIT = 100
@@ -27,7 +30,9 @@ def discover_mcp_tools(
     server_id: str,
     server: MCPServerConfig,
     *,
-    observe: MCPObserver | None = None,
+    events: EventEmitter | None = None,
+    call_id: str | None = None,
+    warn_missing_includes: Callable[[str, list[str]], None] | None = None,
 ) -> MCPDiscoveryResult:
     tool_filter = server.get("filter", {})
     exclude = set(tool_filter.get("exclude", ()))
@@ -38,8 +43,11 @@ def discover_mcp_tools(
     missing: tuple[str, ...] = ()
     termination = "interrupted"
     started = monotonic()
-    if observe:
-        observe("mcp.tool_discovery_started", {"server_id": server_id, "max_tools": max_tools})
+    events = events if events is not None else EventEmitter()
+    sources = (SourceRef(SourceKind.MCP_SERVER, server_id),)
+    events.mcp_tool_discovery_started(
+        server_id=server_id, max_tools=max_tools, call_id=call_id, sources=sources,
+    )
     try:
         client = manager.connect(server_id)
         notifications = client.catalog_notifications
@@ -103,19 +111,10 @@ def discover_mcp_tools(
         termination = "unexpected_error"
         raise
     finally:
-        if observe:
-            observe(
-                "mcp.tool_discovery_completed",
-                {
-                    "server_id": server_id,
-                    "pages": pages,
-                    "received": received,
-                    "evaluated": evaluated,
-                    "selected": len(tools),
-                    "exclusions": exclusions,
-                    "max_tools": max_tools,
-                    "missing_includes": list(missing),
-                    "termination": termination,
-                    "duration_ms": int((monotonic() - started) * 1000),
-                },
-            )
+        events.mcp_tool_discovery_completed(
+            server_id=server_id, call_id=call_id, pages=pages, received=received, evaluated=evaluated,
+            selected=len(tools), exclusions=exclusions, max_tools=max_tools, missing_includes=list(missing),
+            termination=termination, duration_ms=int((monotonic() - started) * 1000), sources=sources,
+        )
+        if missing and warn_missing_includes is not None:
+            warn_missing_includes(server_id, list(missing))

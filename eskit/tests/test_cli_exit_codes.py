@@ -132,9 +132,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     trace = (tmp_path / "trace.jsonl").read_text()
     events = [json.loads(line) for line in trace.splitlines()]
     completed = [
-        event["data"]["details"] for event in events if event["type"] == "mcp.connection_completed"
+        event["data"] for event in events if event["type"] == "mcp.connection_completed"
     ]
-    assert [item["outcome"] for item in completed] == [reason] * attempts
+    assert [(item["outcome"], item["reason"], item["attempts"]) for item in completed] == (
+        [("failed", reason, attempts)] if attempts else []
+    )
+    retries = [event["data"] for event in events if event["type"] == "mcp.connection_retry"]
+    assert [(item["failed_attempt"], item["reason"]) for item in retries] == (
+        [(1, reason)] if attempts == 2 else []
+    )
     assert sum(event["type"] == "ai.context_activation_started" for event in events) == 1
     assert not any(event["type"] == "ai.run_started" for event in events)
 

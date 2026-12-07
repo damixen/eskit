@@ -13,6 +13,7 @@ from eskit.ai.mcp_context import MCPContextLoader
 from eskit.clients import mcp_discovery
 from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_discovery import discover_mcp_tools
+from eskit.events.generated import EventEmitter
 
 
 def page(*names, cursor=None):
@@ -48,9 +49,9 @@ def test_discovery_stops_without_extra_requests(
     manager = Mock()
     listing = manager.connect.return_value.list_tools
     listing.side_effect = pages
-    observe = Mock()
+    events = Mock(spec=EventEmitter)
 
-    result = discover_mcp_tools(manager, "source", settings, observe=observe)
+    result = discover_mcp_tools(manager, "source", settings, events=events)
 
     manager.connect.assert_called_once_with("source")
     assert listing.call_count == len(pages)
@@ -58,8 +59,7 @@ def test_discovery_stops_without_extra_requests(
     assert all(0 < call.kwargs["timeout"] <= 60 for call in listing.call_args_list)
     assert [tool.name for tool in result.tools] == selected
     assert result.missing_includes == tuple(missing)
-    event, details = observe.call_args.args
-    assert event == "mcp.tool_discovery_completed"
+    details = events.mcp_tool_discovery_completed.call_args.kwargs
     assert details["termination"] == termination
     assert details["received"] == received
     assert details["evaluated"] == evaluated
@@ -88,7 +88,7 @@ def test_discovery_failure_never_returns_a_partial_catalog(monkeypatch, pages, l
 
 
 def test_discovery_stops_at_listing_deadline_before_reading_another_page(monkeypatch):
-    clock = iter([0, 10, 10, 70])
+    clock = iter([0, 10, 10, 70, 70])
     monkeypatch.setattr(mcp_discovery, "monotonic", lambda: next(clock))
     manager = Mock()
     manager.connect.return_value.list_tools.return_value = page("one", cursor="next")

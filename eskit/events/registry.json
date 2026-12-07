@@ -137,45 +137,173 @@
         },
         "1017": {
             "type": "mcp.connection_started",
-            "description": "MCP connection attempt started",
+            "description": "MCP connection operation started",
             "parameters": {
-                "details": "dict"
-            }
+                "server_id": "str | None",
+                "call_id": "str | None"
+            },
+            "keyword_only": true
         },
         "1018": {
             "type": "mcp.connection_completed",
-            "description": "MCP connection attempt or reuse ended",
+            "description": "MCP connection operation completed",
             "parameters": {
-                "details": "dict"
-            }
+                "outcome": "str",
+                "reason": "str | None",
+                "is_connected": "bool",
+                "attempts": "int",
+                "duration_ms": "int",
+                "server_id": "str | None",
+                "call_id": "str | None"
+            },
+            "keyword_only": true
         },
         "1019": {
             "type": "mcp.tool_discovery_started",
             "description": "MCP discovery started",
             "parameters": {
-                "details": "dict"
-            }
+                "server_id": "str",
+                "call_id": "str | None",
+                "max_tools": "int"
+            },
+            "keyword_only": true
         },
         "1020": {
             "type": "mcp.tool_discovery_completed",
             "description": "MCP discovery ended",
             "parameters": {
-                "details": "dict"
-            }
+                "server_id": "str",
+                "call_id": "str | None",
+                "pages": "int",
+                "received": "int",
+                "evaluated": "int",
+                "selected": "int",
+                "exclusions": "int",
+                "max_tools": "int",
+                "missing_includes": "list[str]",
+                "termination": "str",
+                "duration_ms": "int"
+            },
+            "keyword_only": true
         },
         "1021": {
             "type": "mcp.session_ended",
             "description": "MCP startup or session interrupted",
             "parameters": {
-                "details": "dict"
-            }
+                "outcome": "str"
+            },
+            "keyword_only": true
         },
         "1022": {
             "type": "mcp.cleanup_completed",
             "description": "MCP scope exited",
             "parameters": {
-                "details": "dict"
-            }
+                "outcome": "str",
+                "clients": "int",
+                "call_id": "str | None"
+            },
+            "keyword_only": true
+        },
+        "1023": {
+            "type": "tool.call_started",
+            "description": "Tool call handling started",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "implementation": "str"
+            },
+            "keyword_only": true
+        },
+        "1025": {
+            "type": "tool.confirmation_completed",
+            "description": "Required tool confirmation completed",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "outcome": "str",
+                "reason": "str",
+                "duration_ms": "int"
+            },
+            "keyword_only": true
+        },
+        "1026": {
+            "type": "tool.invocation_started",
+            "description": "Tool invocation started, before validation and authorization",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "arguments": "dict | None",
+                "execution_mode": "Literal[\"sync\"]"
+            },
+            "keyword_only": true
+        },
+        "1027": {
+            "type": "tool.invocation_completed",
+            "description": "Tool invocation outcome established",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "arguments": "dict | None",
+                "status": "str",
+                "reason": "str | None",
+                "invocation_attempts": "int",
+                "permitted_requests": "int",
+                "guard_rejected": "bool",
+                "duration_ms": "int",
+                "protocol_error_code": "int | None",
+                "failure_stage": "str | None",
+                "constraint": "str | None",
+                "field_path": "list[str | int] | None",
+                "cleanup_reason": "str | None",
+                "client_duration_ms": "int | None",
+                "execution_mode": "Literal[\"sync\"]"
+            },
+            "keyword_only": true
+        },
+        "1028": {
+            "type": "tool.call_completed",
+            "description": "Tool call handling and cleanup completed",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "exit_class": "str",
+                "execution_status": "str | None",
+                "processing_status": "str | None",
+                "processing_reason": "str | None",
+                "cleanup_reason": "str | None",
+                "manager_cleanup_reason": "str | None",
+                "duration_ms": "int",
+                "preflight_reason": "str | None"
+            },
+            "keyword_only": true
+        },
+        "1029": {
+            "type": "tool.confirmation_started",
+            "description": "Required tool confirmation started",
+            "parameters": {
+                "call_id": "str",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "reason": "str"
+            },
+            "keyword_only": true
+        },
+        "1030": {
+            "type": "mcp.connection_retry",
+            "description": "Retry scheduled after an MCP connection attempt failed",
+            "parameters": {
+                "failed_attempt": "int",
+                "reason": "str",
+                "delay_ms": "int",
+                "server_id": "str | None",
+                "call_id": "str | None"
+            },
+            "keyword_only": true
         }
     }
 }

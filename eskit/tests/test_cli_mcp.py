@@ -397,8 +397,8 @@ def test_stale_registration_during_confirmation_fails_without_sending(tmp_path, 
     monkeypatch.setattr("eskit.ai.mcp_confirmation.confirm_mcp_invocation", approve)
     manager_factory = mcp_client_manager.MCPClientManager
 
-    def track_manager(servers):
-        manager = manager_factory(servers)
+    def track_manager(servers, **kwargs):
+        manager = manager_factory(servers, **kwargs)
         created.append(manager)
         return manager
 

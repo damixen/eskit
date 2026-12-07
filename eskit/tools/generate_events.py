@@ -11,9 +11,15 @@ TYPE_MAP = {
     "str": "str",
     "dict": "dict",
     "Any": "Any",
+    'Literal["sync"]': 'Literal["sync"]',
     "int": "int",
     "bool": "bool",
     "list": "list",
+    "list[str]": "list[str]",
+    "str | None": "str | None",
+    "int | None": "int | None",
+    "dict | None": "dict | None",
+    "list[str | int] | None": "list[str | int] | None",
 }
 
 EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
@@ -79,6 +85,9 @@ def validate_registry(registry: dict) -> None:
 
         # Parameters
         parameters = event.get("parameters", {})
+        keyword_only = event.get("keyword_only", False)
+        if type(keyword_only) is not bool:
+            raise ValueError(f"keyword_only for {event_type} must be a boolean")
 
         if not isinstance(parameters, dict):
             raise ValueError(f"Parameters for {event_type} must be an object")
@@ -87,12 +96,14 @@ def validate_registry(registry: dict) -> None:
             if not isinstance(parameter, str):
                 raise ValueError(f"Invalid parameter name in {event_type}")
 
-            if not type_name in TYPE_MAP:
+            if not isinstance(type_name, str) or type_name not in TYPE_MAP:
                 raise ValueError(
                     f"Unsupported parameter type "
                     f"{type_name!r} in "
                     f"{event_type}.{parameter}"
                 )
+            if type_name.endswith(" | None") and not keyword_only:
+                raise ValueError(f"Nullable parameter {event_type}.{parameter} requires keyword-only fields")
 
 
 def event_constant(event_type: str) -> str:
@@ -101,7 +112,7 @@ def event_constant(event_type: str) -> str:
 
 def method_name(event_type: str) -> str:
     namespace, name = event_type.split(".", 1)
-    return f"mcp_{name}" if namespace == "mcp" else name
+    return name if namespace == "ai" else f"{namespace}_{name}"
 
 
 def python_type(type_name: str) -> str:
@@ -126,14 +137,20 @@ def generate_event_method(event: dict) -> list[str]:
     constant = event_constant(event_type)
     name = method_name(event_type)
     parameters = event.get("parameters", {})
+    keyword_only = event.get("keyword_only", False)
 
     lines = []
 
     lines.append(f"    def {name}(")
     lines.append("        self,")
+    if keyword_only:
+        lines.append("        *,")
     for parameter, type_name in parameters.items():
-        lines.append(f"        {parameter}: " f"{python_type(type_name)},")
-    lines.extend(("        *,", "        sources: tuple[SourceRef, ...] = (),", "    ) -> None:"))
+        default = " = None" if type_name.endswith(" | None") else ""
+        lines.append(f"        {parameter}: {python_type(type_name)}{default},")
+    if not keyword_only:
+        lines.append("        *,")
+    lines.extend(("        sources: tuple[SourceRef, ...] = (),", "    ) -> None:"))
 
     lines.append("        self._emit(")
     lines.append(f"            {constant},")
@@ -156,8 +173,9 @@ def generate_event_method(event: dict) -> list[str]:
 def generate_emitter(registry: dict) -> list[str]:
     lines = [
         "class EventEmitter:",
-        "    def __init__(self, bus: EventBus) -> None:",
+        "    def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:",
         "        self._bus = bus",
+        "        self._isolate_listener_errors = isolate_listener_errors",
         "",
         "    def _emit(",
         "        self,",
@@ -165,18 +183,19 @@ def generate_emitter(registry: dict) -> list[str]:
         "        data: dict[str, Any],",
         "        sources: tuple[SourceRef, ...],",
         "    ) -> None:",
-        "        self._bus.emit(",
-        "            Event.create(",
-        "                type_id=type_id,",
-        "                data=data,",
-        "                sources=sources,",
-        "            )",
-        "        )",
+        "        if self._bus is None:",
+        "            return",
+        "        event = Event.create(type_id=type_id, data=data, sources=sources)",
+        "        try:",
+        "            self._bus.emit(event)",
+        "        except Exception:",
+        "            if not self._isolate_listener_errors:",
+        "                raise",
         "",
     ]
 
     for event in registry["events"].values():
-        if event["type"].startswith(("ai.", "mcp.")):
+        if event["type"].startswith(("ai.", "mcp.", "tool.")):
             lines.extend(generate_event_method(event))
 
     return lines
@@ -190,7 +209,7 @@ def generate(registry: dict) -> str:
         "",
         '"""Generated event definitions."""',
         "",
-        "from typing import Any",
+        "from typing import Any, Literal",
         "",
         "from eskit.data_policy import SourceRef",
         "from eskit.events.bus import EventBus",

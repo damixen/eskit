@@ -1297,20 +1297,11 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
 
     command_ir = describe_parser(build_parser())
 
-    def observe(event, data):
-        emit = getattr(events, event.replace(".", "_"))
-        if event in {
-            "mcp.connection_started", "mcp.connection_completed",
-            "mcp.tool_discovery_started", "mcp.tool_discovery_completed",
-        } and data.get("server_id") in mcp_servers:
-            emit(data, sources=(SourceRef(SourceKind.MCP_SERVER, data["server_id"]),))
-        else:
-            emit(data)
-        if event == "mcp.tool_discovery_completed" and data["missing_includes"]:
-            logger.warning(
-                "MCP server %r did not return requested tools: %r",
-                data["server_id"], data["missing_includes"],
-            )
+    def observe_activation(event, data):
+        getattr(events, event)(data)
+
+    def warn_missing_includes(server_id, missing):
+        logger.warning("MCP server %r did not return requested tools: %r", server_id, missing)
 
     from eskit.clients.mcp_client import MCPClientError
 
@@ -1319,16 +1310,18 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
         from eskit.ai.mcp_context import MCPContextLoader
         from eskit.clients.mcp_client_manager import MCPClientManager
 
-        manager_scope = MCPClientManager(mcp_servers, observe=observe)
+        manager_scope = MCPClientManager(mcp_servers, events=events)
 
     try:
         with manager_scope as manager:
-            loaders = [MCPContextLoader(mcp_servers, manager, observe=observe)] if manager else []
+            loaders = [MCPContextLoader(
+                mcp_servers, manager, events=events, warn_missing_includes=warn_missing_includes,
+            )] if manager else []
             builder = ContextToolBuilder(
                 NativeContextLoader(command_ir, args.contexts or ()),
                 loaders,
                 restricted_contexts=enabled,
-                observe=observe,
+                observe=observe_activation,
             )
             for context in sorted(requested_mcp):
                 outcome = builder.add_context(context)
@@ -1347,9 +1340,9 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
     except BaseException as error:
         if requested_mcp:
             try:
-                events.mcp_session_ended({
-                    "outcome": "unexpected_error" if isinstance(error, Exception) else "interrupted",
-                })
+                events.mcp_session_ended(
+                    outcome="unexpected_error" if isinstance(error, Exception) else "interrupted",
+                )
             except Exception:
                 error.add_note("MCP session outcome could not be recorded.")
         raise

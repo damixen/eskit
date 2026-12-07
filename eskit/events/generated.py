@@ -4,7 +4,7 @@
 
 """Generated event definitions."""
 
-from typing import Any
+from typing import Any, Literal
 
 from eskit.data_policy import SourceRef
 from eskit.events.bus import EventBus
@@ -32,10 +32,18 @@ MCP_TOOL_DISCOVERY_STARTED = 1019
 MCP_TOOL_DISCOVERY_COMPLETED = 1020
 MCP_SESSION_ENDED = 1021
 MCP_CLEANUP_COMPLETED = 1022
+TOOL_CALL_STARTED = 1023
+TOOL_CONFIRMATION_COMPLETED = 1025
+TOOL_INVOCATION_STARTED = 1026
+TOOL_INVOCATION_COMPLETED = 1027
+TOOL_CALL_COMPLETED = 1028
+TOOL_CONFIRMATION_STARTED = 1029
+MCP_CONNECTION_RETRY = 1030
 
 class EventEmitter:
-    def __init__(self, bus: EventBus) -> None:
+    def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
         self._bus = bus
+        self._isolate_listener_errors = isolate_listener_errors
 
     def _emit(
         self,
@@ -43,13 +51,14 @@ class EventEmitter:
         data: dict[str, Any],
         sources: tuple[SourceRef, ...],
     ) -> None:
-        self._bus.emit(
-            Event.create(
-                type_id=type_id,
-                data=data,
-                sources=sources,
-            )
-        )
+        if self._bus is None:
+            return
+        event = Event.create(type_id=type_id, data=data, sources=sources)
+        try:
+            self._bus.emit(event)
+        except Exception:
+            if not self._isolate_listener_errors:
+                raise
 
     def run_started(
         self,
@@ -321,84 +330,314 @@ class EventEmitter:
 
     def mcp_connection_started(
         self,
-        details: dict,
         *,
+        server_id: str | None = None,
+        call_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CONNECTION_STARTED,
             {
-                "details": details,
+                "server_id": server_id,
+                "call_id": call_id,
             },
             sources=sources,
         )
 
     def mcp_connection_completed(
         self,
-        details: dict,
         *,
+        outcome: str,
+        reason: str | None = None,
+        is_connected: bool,
+        attempts: int,
+        duration_ms: int,
+        server_id: str | None = None,
+        call_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CONNECTION_COMPLETED,
             {
-                "details": details,
+                "outcome": outcome,
+                "reason": reason,
+                "is_connected": is_connected,
+                "attempts": attempts,
+                "duration_ms": duration_ms,
+                "server_id": server_id,
+                "call_id": call_id,
             },
             sources=sources,
         )
 
     def mcp_tool_discovery_started(
         self,
-        details: dict,
         *,
+        server_id: str,
+        call_id: str | None = None,
+        max_tools: int,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_TOOL_DISCOVERY_STARTED,
             {
-                "details": details,
+                "server_id": server_id,
+                "call_id": call_id,
+                "max_tools": max_tools,
             },
             sources=sources,
         )
 
     def mcp_tool_discovery_completed(
         self,
-        details: dict,
         *,
+        server_id: str,
+        call_id: str | None = None,
+        pages: int,
+        received: int,
+        evaluated: int,
+        selected: int,
+        exclusions: int,
+        max_tools: int,
+        missing_includes: list[str],
+        termination: str,
+        duration_ms: int,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_TOOL_DISCOVERY_COMPLETED,
             {
-                "details": details,
+                "server_id": server_id,
+                "call_id": call_id,
+                "pages": pages,
+                "received": received,
+                "evaluated": evaluated,
+                "selected": selected,
+                "exclusions": exclusions,
+                "max_tools": max_tools,
+                "missing_includes": missing_includes,
+                "termination": termination,
+                "duration_ms": duration_ms,
             },
             sources=sources,
         )
 
     def mcp_session_ended(
         self,
-        details: dict,
         *,
+        outcome: str,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_SESSION_ENDED,
             {
-                "details": details,
+                "outcome": outcome,
             },
             sources=sources,
         )
 
     def mcp_cleanup_completed(
         self,
-        details: dict,
         *,
+        outcome: str,
+        clients: int,
+        call_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
             MCP_CLEANUP_COMPLETED,
             {
-                "details": details,
+                "outcome": outcome,
+                "clients": clients,
+                "call_id": call_id,
+            },
+            sources=sources,
+        )
+
+    def tool_call_started(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        implementation: str,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_CALL_STARTED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "implementation": implementation,
+            },
+            sources=sources,
+        )
+
+    def tool_confirmation_completed(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        outcome: str,
+        reason: str,
+        duration_ms: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_CONFIRMATION_COMPLETED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "outcome": outcome,
+                "reason": reason,
+                "duration_ms": duration_ms,
+            },
+            sources=sources,
+        )
+
+    def tool_invocation_started(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        arguments: dict | None = None,
+        execution_mode: Literal["sync"],
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_INVOCATION_STARTED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "execution_mode": execution_mode,
+            },
+            sources=sources,
+        )
+
+    def tool_invocation_completed(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        arguments: dict | None = None,
+        status: str,
+        reason: str | None = None,
+        invocation_attempts: int,
+        permitted_requests: int,
+        guard_rejected: bool,
+        duration_ms: int,
+        protocol_error_code: int | None = None,
+        failure_stage: str | None = None,
+        constraint: str | None = None,
+        field_path: list[str | int] | None = None,
+        cleanup_reason: str | None = None,
+        client_duration_ms: int | None = None,
+        execution_mode: Literal["sync"],
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_INVOCATION_COMPLETED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "status": status,
+                "reason": reason,
+                "invocation_attempts": invocation_attempts,
+                "permitted_requests": permitted_requests,
+                "guard_rejected": guard_rejected,
+                "duration_ms": duration_ms,
+                "protocol_error_code": protocol_error_code,
+                "failure_stage": failure_stage,
+                "constraint": constraint,
+                "field_path": field_path,
+                "cleanup_reason": cleanup_reason,
+                "client_duration_ms": client_duration_ms,
+                "execution_mode": execution_mode,
+            },
+            sources=sources,
+        )
+
+    def tool_call_completed(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        exit_class: str,
+        execution_status: str | None = None,
+        processing_status: str | None = None,
+        processing_reason: str | None = None,
+        cleanup_reason: str | None = None,
+        manager_cleanup_reason: str | None = None,
+        duration_ms: int,
+        preflight_reason: str | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_CALL_COMPLETED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "exit_class": exit_class,
+                "execution_status": execution_status,
+                "processing_status": processing_status,
+                "processing_reason": processing_reason,
+                "cleanup_reason": cleanup_reason,
+                "manager_cleanup_reason": manager_cleanup_reason,
+                "duration_ms": duration_ms,
+                "preflight_reason": preflight_reason,
+            },
+            sources=sources,
+        )
+
+    def tool_confirmation_started(
+        self,
+        *,
+        call_id: str,
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        reason: str,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_CONFIRMATION_STARTED,
+            {
+                "call_id": call_id,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "reason": reason,
+            },
+            sources=sources,
+        )
+
+    def mcp_connection_retry(
+        self,
+        *,
+        failed_attempt: int,
+        reason: str,
+        delay_ms: int,
+        server_id: str | None = None,
+        call_id: str | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_CONNECTION_RETRY,
+            {
+                "failed_attempt": failed_attempt,
+                "reason": reason,
+                "delay_ms": delay_ms,
+                "server_id": server_id,
+                "call_id": call_id,
             },
             sources=sources,
         )

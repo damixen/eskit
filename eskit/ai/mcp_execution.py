@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 import json
 import math
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from jsonschema import Draft202012Validator
@@ -16,6 +17,9 @@ from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_error_diagnostics import ExternalError, ResponseDiagnostic
 from eskit.clients.mcp_invocation import AuthorizationError
 from eskit.clients.mcp_policy import evaluate_mcp_confirmation
+from eskit.data_policy import SourceKind, SourceRef
+from eskit.events.generated import EventEmitter
+from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
 
 if TYPE_CHECKING:
     from eskit.ai.context import CompiledContext
@@ -52,6 +56,12 @@ class MCPExecutionResult:
     cleanup_reason: str | None = None
     external_error: ExternalError | None = field(default=None, repr=False)
     diagnostic: ResponseDiagnostic | None = field(default=None, repr=False)
+    failure_stage: str | None = None
+    constraint: str | None = None
+    field_path: list[str | int] | None = None
+    guard_rejected: bool = False
+    client_duration_ms: int | None = None
+    effective_arguments: dict | None = field(default=None, repr=False)
 
 
 def _copy_json(value):
@@ -69,6 +79,17 @@ def _copy_json(value):
     raise ValueError("Expected a plain JSON value.")
 
 
+def _snapshot_arguments(arguments: object) -> dict | None:
+    if type(arguments) is not dict:
+        return None
+    try:
+        snapshot = _copy_json(arguments)
+        json.dumps(snapshot, ensure_ascii=True, allow_nan=False)
+    except (ValueError, RuntimeError):
+        return None
+    return snapshot
+
+
 def execute_mcp_tool(
     context: "CompiledContext",
     servers: "Mapping[str, MCPServerConfig]",
@@ -77,22 +98,62 @@ def execute_mcp_tool(
     arguments: object,
     *,
     confirm: Callable[[MCPConfirmationRequest], bool],
+    lifecycle: ToolLifecycle | None = None,
+    events: EventEmitter | None = None,
+) -> MCPExecutionResult:
+    if lifecycle is None:
+        lifecycle = ToolLifecycle()
+    events = events if events is not None else EventEmitter()
+    execution_mode = "sync"
+    events.tool_invocation_started(
+        call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        arguments=_snapshot_arguments(arguments), execution_mode=execution_mode,
+        sources=lifecycle.sources,
+    )
+    started = monotonic()
+    result = _execute_mcp_tool(context, servers, manager, tool_name, arguments,
+                               confirm=confirm, lifecycle=lifecycle, events=events)
+    events.tool_invocation_completed(
+        call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        status=result.status.value, reason=result.reason, failure_stage=result.failure_stage,
+        constraint=result.constraint, field_path=result.field_path,
+        invocation_attempts=result.invocation_attempts, permitted_requests=result.permitted_requests,
+        guard_rejected=result.guard_rejected, cleanup_reason=result.cleanup_reason,
+        duration_ms=elapsed_ms(started), client_duration_ms=result.client_duration_ms,
+        protocol_error_code=result.external_error.code if result.external_error is not None else None,
+        arguments=_copy_json(result.effective_arguments), execution_mode=execution_mode,
+        sources=lifecycle.sources,
+    )
+    return result
+
+
+def _execute_mcp_tool(
+    context: "CompiledContext",
+    servers: "Mapping[str, MCPServerConfig]",
+    manager: "MCPClientManager",
+    tool_name: str,
+    arguments: object,
+    *,
+    confirm: Callable[[MCPConfirmationRequest], bool],
+    lifecycle: ToolLifecycle,
+    events: EventEmitter,
 ) -> MCPExecutionResult:
     binding = context.bindings.get(tool_name)
-    if binding is None:
-        return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="unregistered_tool",
-                                  message="MCP tool is not registered.")
 
-    def outcome(status, *, reason=None, message=None, attempts=0, raw_result=None, permitted=0, cleanup=None,
-                external_error=None, diagnostic=None):
+    def outcome(status, **fields):
         return MCPExecutionResult(
-            status, binding.server_id, binding.remote_tool_name, attempts, reason, message,
-            raw_result, permitted, cleanup, external_error, diagnostic,
+            status=status,
+            server_id=binding.server_id if binding else None,
+            remote_tool_name=binding.remote_tool_name if binding else None,
+            **fields,
         )
+
+    if binding is None:
+        return outcome(MCPExecutionStatus.REJECTED, reason="unregistered_tool", failure_stage="input", message="MCP tool is not registered.")
 
     definition = context.mcp_definition(tool_name)
     if definition is None or definition.name != binding.remote_tool_name:
-        return outcome(MCPExecutionStatus.REJECTED, reason="invalid_binding",
+        return outcome(MCPExecutionStatus.REJECTED, reason="invalid_binding", failure_stage="input",
                        message="MCP tool registration is incomplete or inconsistent.")
 
     server = servers.get(binding.server_id)
@@ -104,48 +165,63 @@ def execute_mcp_tool(
         or overview.get("metadata", {}).get("context") != server.get("context")
         or server.get("context") not in context.active_contexts
     ):
-        return outcome(MCPExecutionStatus.REJECTED, reason="ineligible_server",
+        return outcome(MCPExecutionStatus.REJECTED, reason="ineligible_server", failure_stage="input",
                        message="MCP server is not eligible for this invocation.")
 
+    lifecycle.source = SourceRef(SourceKind.MCP_SERVER, binding.server_id)
+    lifecycle.tool_name = binding.remote_tool_name
+
     if type(arguments) is not dict:
-        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="argument_object_required",
+        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="argument_object_required", failure_stage="input",
                        message="MCP arguments must be a JSON object.")
     try:
         submitted = _copy_json(arguments)
     except (ValueError, RecursionError):
-        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="invalid_json_arguments",
+        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="invalid_json_arguments", failure_stage="input",
                        message="MCP arguments must contain finite, acyclic JSON values.")
 
     validator = Draft202012Validator(definition.input_schema, registry=Registry())
     try:
         error = next(validator.iter_errors(submitted), None)
     except Unresolvable:
-        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="unresolved_schema_reference",
+        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="unresolved_schema_reference", failure_stage="input",
                        message="MCP input schema contains a reference unavailable locally.")
     except RecursionError:
-        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="schema_validation_depth",
+        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="schema_validation_depth", failure_stage="input",
                        message="MCP input schema or arguments exceed validation nesting limits.")
     if error is not None:
         path = json.dumps(list(error.absolute_path), ensure_ascii=True)
         constraint = json.dumps(error.validator, ensure_ascii=True)
-        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="schema_validation_failed",
+        schema_path = tuple(error.absolute_schema_path)
+        properties = {
+            name for parent, name in zip(schema_path, schema_path[1:])
+            if parent == "properties" and type(name) is str
+        }
+        field_path = [part if type(part) is int or part in properties else "*" for part in error.absolute_path]
+        return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="schema_validation_failed", failure_stage="input",
+                       constraint=error.validator, field_path=field_path,
                        message=f"MCP arguments at path {path} failed the {constraint} constraint.")
 
     decision = evaluate_mcp_confirmation(server, definition.name, definition.annotations)
     if decision.reason == "invalid_policy":
-        return outcome(MCPExecutionStatus.REJECTED, reason=decision.reason,
+        return outcome(MCPExecutionStatus.REJECTED, reason=decision.reason, failure_stage="authorization",
                        message="MCP confirmation policy is invalid.")
 
     try:
         client = manager.get(binding.server_id)
     except MCPClientError:
-        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason="client_unavailable",
+        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason="client_unavailable", failure_stage="authorization",
                        message="MCP client is unavailable for the registered server.")
 
     try:
         authorization = client.prepare_invocation(binding.registration, definition, submitted)
     except AuthorizationError as failure:
-        return outcome(MCPExecutionStatus.REJECTED, reason=str(failure),
+        reason = str(failure)
+        if reason not in {
+            "stale_registration", "unsupported_protocol", "unsupported_header_mapping", "unsupported_request_encoding",
+        }:
+            reason = "authorization_rejected"
+        return outcome(MCPExecutionStatus.REJECTED, reason=reason, failure_stage="authorization",
                        message="MCP registration or request contract is unavailable. Start a new session if stale.")
 
     if decision.required:
@@ -161,19 +237,37 @@ def execute_mcp_tool(
                 json.dumps(submitted, ensure_ascii=True, allow_nan=False, indent=2),
             ])
         except (ValueError, RecursionError):
-            return outcome(MCPExecutionStatus.REJECTED, reason="unsafe_confirmation_display",
+            return outcome(MCPExecutionStatus.REJECTED, reason="unsafe_confirmation_display", failure_stage="confirmation",
                            message="MCP invocation could not be displayed safely.")
 
         request = MCPConfirmationRequest(display, definition.name if destructive else None)
+        events.tool_confirmation_started(
+            call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+            reason=decision.reason, sources=lifecycle.sources,
+        )
+        confirmation_started = monotonic()
         try:
-            approved = confirm(request)
+            approved = confirm(request) is True
         except (EOFError, OSError):
             approved = False
-        if approved is not True:
-            return outcome(MCPExecutionStatus.CANCELED, reason="confirmation_not_granted",
-                           message="MCP invocation was not confirmed.")
 
+        events.tool_confirmation_completed(
+            call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+            outcome="approved" if approved else "denied",
+            reason=decision.reason, duration_ms=elapsed_ms(confirmation_started), sources=lifecycle.sources,
+        )
+        if not approved:
+            return outcome(MCPExecutionStatus.CANCELED, reason="confirmation_not_granted",
+                           failure_stage="confirmation", message="MCP invocation was not confirmed.")
+
+    effective_arguments = _snapshot_arguments(submitted)
+    client_started = monotonic()
     invocation = client.invoke_authorized(authorization)
+    client_fields = {
+        "invocation_attempts": 1,
+        "client_duration_ms": elapsed_ms(client_started),
+        "effective_arguments": effective_arguments,
+    }
     permitted = invocation.permitted_requests
     if invocation.guard_rejected:
         cleanup = manager.invalidate(binding.server_id, client)
@@ -182,21 +276,22 @@ def execute_mcp_tool(
             "MCP request guard rejected a later request. The earlier remote outcome is unknown."
             if permitted else "MCP request failed the pre-send authorization guard."
         )
-        return outcome(status, reason=invocation.reason, message=message,
-                       attempts=1, permitted=permitted, cleanup=cleanup)
+        return outcome(status, reason=invocation.reason, message=message, failure_stage="client",
+                       permitted_requests=permitted, cleanup_reason=cleanup, guard_rejected=True, **client_fields)
     if invocation.reason in {"stale_registration", "authorization_consumed", "request_not_sent"}:
-        return outcome(MCPExecutionStatus.REJECTED, reason=invocation.reason, attempts=1,
-                       message="MCP authorization could not be sent.")
+        return outcome(MCPExecutionStatus.REJECTED, reason=invocation.reason, failure_stage="client",
+                       message="MCP authorization could not be sent.", **client_fields)
     if invocation.reason in {"header_mismatch", "input_required", "invalid_response", "unsupported_result_type"}:
-        return outcome(MCPExecutionStatus.RESPONSE_REJECTED, reason=invocation.reason,
+        return outcome(MCPExecutionStatus.RESPONSE_REJECTED, reason=invocation.reason, failure_stage="client",
                        message="MCP response was rejected. Remote effects are not established.",
-                       attempts=1, permitted=permitted, external_error=invocation.external_error,
-                       diagnostic=invocation.diagnostic)
+                       permitted_requests=permitted, external_error=invocation.external_error,
+                       diagnostic=invocation.diagnostic, **client_fields)
     if invocation.reason:
-        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason=invocation.reason,
+        return outcome(MCPExecutionStatus.INVOCATION_FAILED, reason=invocation.reason, failure_stage="client",
                        message="MCP request failed. The remote execution outcome is unknown.",
-                       attempts=1, permitted=permitted, external_error=invocation.external_error,
-                       diagnostic=invocation.diagnostic)
+                       permitted_requests=permitted, external_error=invocation.external_error,
+                       diagnostic=invocation.diagnostic, **client_fields)
     raw_result = invocation.raw_result
     status = MCPExecutionStatus.REMOTE_ERROR if raw_result.is_error else MCPExecutionStatus.SUCCESS
-    return outcome(status, attempts=1, permitted=permitted, raw_result=raw_result)
+    return outcome(status, failure_stage="client" if raw_result.is_error else None,
+                   permitted_requests=permitted, raw_result=raw_result, **client_fields)

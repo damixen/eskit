@@ -1,0 +1,552 @@
+import json
+from inspect import Parameter, signature
+from pathlib import Path
+from threading import get_ident
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from eskit.cli import build_parser
+from eskit.data_policy import DisclosureDestination, PolicyProfile, PolicyRegistry, SourceKind, SourceRef
+from eskit.events.bus import EventBus
+from eskit.events.generated import EventEmitter
+from eskit.events.registry import EventRegistry
+from eskit.exit_code import ExitCode
+from eskit.processing import PassAction, PassResult
+from eskit.tests.test_cli_mcp import ErrorWire, config_path
+from eskit.tests.test_mcp_controlled_invocation import ID, Wire
+from eskit.tools.generate_events import generate, load_registry, method_name
+
+
+CANARY = "submission-canary"
+
+
+def cli(path, observer, *, server=ID, tool="echo", arguments='{"value":"requested value"}', policies=None):
+    args = build_parser().parse_args([
+        "mcp", "call", server, tool, "--args", arguments, "--config", str(path), "--json",
+    ])
+    if observer is not None and not isinstance(observer, EventBus):
+        registry = EventRegistry()
+        bus = EventBus()
+        bus.subscribe(lambda event: observer(registry.get_type(event.type_id), event.data, event.sources))
+    else:
+        bus = observer
+    return args.function(args, policy_registry=policies, bus=bus)
+
+
+def test_registry_generation_preserves_existing_ids():
+    registry = load_registry()
+    assert registry["events"]["1001"]["type"] == "ai.run_started"
+    assert registry["events"]["1017"]["type"] == "mcp.connection_started"
+    assert registry["events"]["1018"]["type"] == "mcp.connection_completed"
+    assert registry["events"]["1022"]["type"] == "mcp.cleanup_completed"
+    assert "1024" not in registry["events"]
+    assert {int(i): definition["type"] for i, definition in registry["events"].items() if int(i) >= 1023} == {
+        1023: "tool.call_started",
+        1025: "tool.confirmation_completed",
+        1026: "tool.invocation_started",
+        1027: "tool.invocation_completed",
+        1028: "tool.call_completed",
+        1029: "tool.confirmation_started",
+        1030: "mcp.connection_retry",
+    }
+    generated = Path(__file__).resolve().parents[1] / "events" / "generated.py"
+    assert generated.read_text() == generate(registry)
+
+
+def test_non_call_command_does_not_publish_tool_events(tmp_path, capsys):
+    bus = EventBus()
+    received = []
+    bus.subscribe(received.append)
+    config = config_path(tmp_path)
+    args = build_parser().parse_args(["mcp", "list", "--config", str(config), "--json"])
+    assert args.function(args, bus=bus) == ExitCode.SUCCESS
+    assert json.loads(capsys.readouterr().out)["data"] == [{"server": ID, "enabled": True}]
+    assert received == []
+
+
+@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1031)])
+def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_id):
+    definition = load_registry()["events"][str(event_id)]
+    fields = definition["parameters"]
+    assert "details" not in fields
+    method = getattr(EventEmitter, method_name(definition["type"]))
+    parameters = signature(method).parameters
+    assert list(parameters) == ["self", *fields, "sources"]
+    bus = EventBus()
+    received = []
+    bus.subscribe(received.append)
+    values = {"str": "fixture", "int": 1, "bool": False, "list[str]": ["fixture"], 'Literal["sync"]': "sync"}
+    required = {}
+    expected = {}
+    for name, field_type in fields.items():
+        assert parameters[name].kind is Parameter.KEYWORD_ONLY
+        if field_type.endswith(" | None"):
+            assert parameters[name].default is None
+            expected[name] = None
+        else:
+            assert parameters[name].default is Parameter.empty
+            required[name] = expected[name] = values[field_type]
+    source = SourceRef(SourceKind.MCP_SERVER, "source")
+    method(EventEmitter(bus), **required, sources=(source,))
+    assert received[0].type_id == event_id
+    assert received[0].data == expected and received[0].sources == (source,)
+
+
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("arguments", "invalid_arguments_json"),
+    ("config", "invalid_config"),
+    ("server", "unknown_server"),
+    ("disabled", "disabled_server"),
+    ("tool", "tool_not_registered"),
+    ("discovery", "missing_credential"),
+])
+def test_early_rejection_correlation_provenance_and_no_invocation(tmp_path, monkeypatch, capsys, mode, reason):
+    path = config_path(tmp_path, enabled=mode != "disabled")
+    if mode == "config":
+        path.write_text(CANARY)
+    kw = {
+        "arguments": {"arguments": CANARY},
+        "server": {"server": CANARY},
+        "tool": {"tool": CANARY},
+    }.get(mode, {})
+    if mode == "discovery":
+        from eskit.ai.context import ActivationStatus
+
+        activation = SimpleNamespace(
+            status=ActivationStatus.FAILED, reason=reason, message="Fixture discovery failure.",
+        )
+        monkeypatch.setattr("eskit.cli_mcp._registered", Mock(return_value=(None, activation)))
+    wire = Wire()
+    rows = []
+    with wire.manager(monkeypatch):
+        assert cli(path, lambda *event: rows.append(event), **kw) == ExitCode.FAILURE
+    assert json.loads(capsys.readouterr().out)["reason"] == reason
+    assert wire.calls == []
+    tool_rows = [row for row in rows if row[0].startswith("tool.")]
+    assert [row[0] for row in tool_rows] == ["tool.call_started", "tool.call_completed"]
+    assert len({details["call_id"] for _, details, _ in rows}) == 1
+    assert tool_rows[1][1]["preflight_reason"] == reason and tool_rows[1][1]["tool_name"] is None
+    source = (SourceRef(SourceKind.MCP_SERVER, ID),) if mode in {"disabled", "tool", "discovery"} else ()
+    assert tool_rows[1][2] == source
+    assert tool_rows[1][1]["execution_status"] is None
+    assert CANARY not in repr(rows)
+
+
+def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_output(tmp_path, monkeypatch, capsys):
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    registry = EventRegistry()
+    rows = []
+    owner = get_ident()
+
+    def receive(event):
+        assert get_ident() == owner
+        rows.append(event)
+
+    bus = EventBus()
+    bus.subscribe(receive)
+    wire = Wire()
+    with wire.manager(monkeypatch):
+        assert cli(path, bus) == ExitCode.SUCCESS
+        observed_output = capsys.readouterr()
+        assert cli(path, None) == ExitCode.SUCCESS
+        assert capsys.readouterr() == observed_output
+        assert len(wire.calls) == 2 and wire.calls[0] == wire.calls[1]
+
+    assert [event.sequence_id for event in rows] == list(range(1, len(rows) + 1))
+    names = [registry.get_type(event.type_id) for event in rows]
+    assert names == [
+        "tool.call_started", "mcp.tool_discovery_started", "mcp.connection_started",
+        "mcp.connection_completed", "mcp.tool_discovery_completed",
+        "tool.invocation_started", "tool.invocation_completed", "mcp.cleanup_completed", "tool.call_completed",
+    ]
+    details = [event.data for event in rows]
+    assert len({info["call_id"] for info in details}) == 1
+    completed = details[names.index("tool.invocation_completed")]
+    assert details[names.index("tool.invocation_started")]["arguments"] == {"value": "requested value"}
+    assert completed["arguments"] == {"value": "requested value"}
+    assert details[names.index("tool.invocation_started")]["execution_mode"] == completed["execution_mode"] == "sync"
+    assert completed["invocation_attempts"] == completed["permitted_requests"] == 1
+    assert completed["status"] == details[-1]["execution_status"] == "success"
+    assert completed["failure_stage"] is None and details[-1]["preflight_reason"] is None
+    assert completed["duration_ms"] >= completed["client_duration_ms"] >= 0
+    assert details[-1]["processing_status"] == "accepted"
+    assert all(info["duration_ms"] >= 0 for info in details if "duration_ms" in info)
+    assert rows[0].sources == rows[-2].sources == ()
+    assert rows[-1].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
+    assert CANARY not in json.dumps(details)
+
+
+@pytest.mark.parametrize(("answer", "exit_code", "disposition"), [
+    ("yes", ExitCode.SUCCESS, "approved"), ("no", ExitCode.CANCELED, "denied"),
+])
+def test_confirmation_emits_disposition_once(tmp_path, monkeypatch, capsys, answer, exit_code, disposition):
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    read = Mock(return_value=answer)
+    monkeypatch.setattr("builtins.input", read)
+    wire = Wire()
+    rows = []
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path), lambda *event: rows.append(event)) == exit_code
+    read.assert_called_once()
+    assert "Proceed with execution?" in capsys.readouterr().err
+    stages = [(name, data) for name, data, _ in rows if name.startswith(("tool.invocation_", "tool.confirmation_"))]
+    assert [name for name, _ in stages] == [
+        "tool.invocation_started", "tool.confirmation_started", "tool.confirmation_completed", "tool.invocation_completed",
+    ]
+    started, decision, invocation = (fields for _, fields in stages[1:])
+    assert stages[0][1]["execution_mode"] == invocation["execution_mode"] == "sync"
+    assert started["reason"] == decision["reason"] == "strict_default"
+    assert decision["outcome"] == disposition
+    assert len(wire.calls) == (disposition == "approved")
+    if disposition == "denied":
+        assert invocation["status"] == "canceled"
+        assert invocation["reason"] == "confirmation_not_granted" and invocation["failure_stage"] == "confirmation"
+        assert invocation["invocation_attempts"] == invocation["permitted_requests"] == 0
+        assert invocation["client_duration_ms"] is None and invocation["arguments"] is None
+    assert CANARY not in repr(rows)
+
+
+@pytest.mark.parametrize(("case", "execution", "processing", "reason"), [
+    ("remote_error", "remote_error", "accepted", None),
+    ("schema", "success", "blocked", "output_schema_mismatch"),
+    ("timeout", "invocation_failed", None, None),
+    ("protocol", "invocation_failed", None, None),
+    ("disclosure", "success", "blocked", "disclosure_blocked"),
+])
+def test_invocation_and_final_status_are_distinct(tmp_path, monkeypatch, capsys, case, execution, processing, reason):
+    wire = ErrorWire(400, CANARY) if case == "protocol" else Wire(case=case)
+    policies = None
+    settings = {"pre_confirmed": ["echo"]}
+    if case == "disclosure":
+        profile = PolicyProfile(
+            "fixture_policy", (SimpleNamespace(process=lambda data: PassResult(
+                PassAction.BLOCK, reason=CANARY, message=CANARY,
+            )),), frozenset({DisclosureDestination.CLI_RESULT}),
+        )
+        policies = PolicyRegistry((profile,))
+        settings["data_policy"] = profile.name
+    rows = []
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, **settings), lambda *event: rows.append(event), policies=policies) == ExitCode.FAILURE
+    outcome = [data for name, data, _ in rows if name == "tool.invocation_completed"][0]
+    final = rows[-1][1]
+    assert outcome["status"] == final["execution_status"] == execution
+    assert final["processing_status"] == processing and final["processing_reason"] == reason
+    assert outcome["invocation_attempts"] == outcome["permitted_requests"] == len(wire.calls) == 1
+    assert outcome.get("protocol_error_code") == (-32021 if case == "protocol" else None)
+    assert CANARY not in repr(rows)
+
+
+def test_guard_rejection_and_observer_failure_do_not_change_request_or_outcome(tmp_path, monkeypatch, capsys):
+    async def mutate(request):
+        if request.headers.get("Mcp-Method") == "tools/call":
+            request.url = request.url.copy_with(host="different.invalid")
+
+    wire = Wire()
+    rows = []
+
+    def fail(*event):
+        rows.append(event)
+        raise RuntimeError(CANARY)
+
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    with wire.manager(monkeypatch, mutate=mutate):
+        assert cli(path, fail) == ExitCode.FAILURE
+        observed = capsys.readouterr()
+        assert cli(path, None) == ExitCode.FAILURE
+        assert capsys.readouterr() == observed
+    result = next(info for name, info, _ in rows if name == "tool.invocation_completed")
+    assert result["guard_rejected"] is True and result["permitted_requests"] == 0
+    assert result["arguments"] == {"value": "requested value"}
+    assert wire.calls == []
+
+
+def test_process_interrupt_propagates_without_a_fabricated_completion(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", Mock(side_effect=KeyboardInterrupt))
+    wire = Wire()
+    rows = []
+    with wire.manager(monkeypatch), pytest.raises(KeyboardInterrupt):
+        cli(config_path(tmp_path), lambda *event: rows.append(event))
+    assert wire.calls == []
+    assert [name for name, _, _ in rows if name.startswith("tool.")] == [
+        "tool.call_started", "tool.invocation_started", "tool.confirmation_started",
+    ]
+
+
+@pytest.mark.parametrize("during_invalidation", [False, True])
+def test_invocation_interrupt_leaves_started_without_completion(tmp_path, monkeypatch, during_invalidation):
+    from eskit.clients.mcp_client import MCPClient
+    from eskit.clients.mcp_client_manager import MCPClientManager
+
+    async def reject_request(request):
+        if request.headers.get("Mcp-Method") == "tools/call":
+            request.url = request.url.copy_with(host="different.invalid")
+
+    interrupt = Mock(side_effect=KeyboardInterrupt)
+    if during_invalidation:
+        monkeypatch.setattr(MCPClientManager, "invalidate", interrupt)
+    else:
+        monkeypatch.setattr(MCPClient, "invoke_authorized", interrupt)
+
+    wire = Wire()
+    rows = []
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    with wire.manager(monkeypatch, mutate=reject_request), pytest.raises(KeyboardInterrupt):
+        cli(path, lambda *event: rows.append(event))
+
+    interrupt.assert_called_once()
+    assert wire.calls == []
+    assert [name for name, _, _ in rows if name.startswith("tool.invocation_")] == ["tool.invocation_started"]
+    assert all(name != "tool.call_completed" for name, _, _ in rows)
+
+
+def test_invocation_timing_and_result_include_guard_invalidation(monkeypatch):
+    from eskit.ai.mcp_execution import execute_mcp_tool
+    from eskit.clients.mcp_invocation import InvocationOutcome
+    from eskit.tests.test_mcp_execution import TOOL, registered
+
+    context, servers, manager = registered()
+    clock = 0
+
+    def now():
+        return clock
+
+    def after(seconds, value):
+        def advance(*args):
+            nonlocal clock
+            clock += seconds
+            return value
+
+        return advance
+
+    monkeypatch.setattr("eskit.ai.mcp_execution.monotonic", now)
+    monkeypatch.setattr("eskit.tool_lifecycle.monotonic", now)
+    client = manager.get.return_value
+    manager.get.side_effect = after(3, client)
+    client.invoke_authorized.side_effect = after(7, InvocationOutcome(
+        "request_budget_exceeded", permitted_requests=1, guard_rejected=True,
+    ))
+    manager.invalidate.side_effect = after(11, "client_cleanup_failed")
+    registry = EventRegistry()
+    bus = EventBus()
+    events = []
+    bus.subscribe(events.append)
+
+    result = execute_mcp_tool(
+        context, servers, manager, TOOL, {"data": {"count": 2}},
+        confirm=after(5, True), events=EventEmitter(bus),
+    )
+
+    assert [registry.get_type(event.type_id) for event in events] == [
+        "tool.invocation_started", "tool.confirmation_started", "tool.confirmation_completed", "tool.invocation_completed",
+    ]
+    assert events[0].sources == () and events[0].data["tool_name"] is None
+    assert events[-1].sources == (SourceRef(SourceKind.MCP_SERVER, result.server_id),)
+    assert len({event.data["call_id"] for event in events}) == 1
+    assert events[2].data["duration_ms"] == 5_000
+    completed = events[-1].data
+    assert completed["duration_ms"] == 26_000
+    assert completed["client_duration_ms"] == result.client_duration_ms == 7_000
+    assert completed["status"] == result.status.value == "invocation_failed"
+    assert completed["reason"] == result.reason == "request_budget_exceeded"
+    assert completed["invocation_attempts"] == result.invocation_attempts == 1
+    assert completed["permitted_requests"] == result.permitted_requests == 1
+    assert completed["guard_rejected"] is result.guard_rejected is True
+    assert completed["cleanup_reason"] == result.cleanup_reason == "client_cleanup_failed"
+
+
+def test_distinct_early_calls_have_distinct_correlation_ids(tmp_path, capsys):
+    rows = []
+    for _ in range(2):
+        assert cli(tmp_path / "unused", lambda *row: rows.append(row), arguments=CANARY) == ExitCode.FAILURE
+    assert len(rows) == 4
+    assert rows[0][1]["call_id"] == rows[1][1]["call_id"]
+    assert rows[2][1]["call_id"] == rows[3][1]["call_id"]
+    assert rows[0][1]["call_id"] != rows[2][1]["call_id"]
+
+
+def test_argument_snapshots_are_detached_and_subject_to_trace_policy():
+    from eskit.ai.mcp_execution import execute_mcp_tool
+    from eskit.events.disclosure import EventDisclosure
+    from eskit.tests.test_mcp_execution import TOOL, registered
+    from eskit.tool_lifecycle import ToolLifecycle
+
+    context, servers, manager = registered()
+    client = manager.get.return_value
+    source = SourceRef(SourceKind.MCP_SERVER, "a__b")
+    arguments = {"data": {"count": 2}}
+    registry = EventRegistry()
+    bus = EventBus()
+    seen = {}
+
+    def collect(event):
+        seen[registry.get_type(event.type_id)] = event
+
+    def confirm(request):
+        arguments["data"]["count"] = 99
+        return True
+
+    bus.subscribe(collect)
+    result = execute_mcp_tool(
+        context, servers, manager, TOOL, arguments, confirm=confirm,
+        lifecycle=ToolLifecycle(source=source, tool_name="echo"), events=EventEmitter(bus),
+    )
+    client.prepare_invocation.call_args.args[-1]["data"]["count"] = 100
+    result.effective_arguments["data"]["count"] = 101
+
+    def omit_arguments(data):
+        assert data["arguments"] == {"data": {"count": 2}}
+        return PassResult(PassAction.MODIFY, {key: value for key, value in data.items() if key != "arguments"})
+
+    profile = PolicyProfile("omit_arguments", (SimpleNamespace(process=omit_arguments),),
+                            frozenset({DisclosureDestination.TRACE}))
+    disclosure = EventDisclosure(registry=PolicyRegistry((profile,)), selections={source: profile.name})
+    for name in ("tool.invocation_started", "tool.invocation_completed"):
+        event = seen[name]
+        assert event.sources == (source,)
+        assert event.data["arguments"] == {"data": {"count": 2}}
+        view = disclosure.disclose(event, name, DisclosureDestination.TRACE)
+        assert view.modified and "arguments" not in view.data
+        assert view.data["tool_name"] == "echo"
+        assert event.data["arguments"] == {"data": {"count": 2}}
+
+
+@pytest.mark.parametrize("kind", ["non_object", "non_finite", "cycle", "object"])
+def test_unrepresentable_requested_arguments_dont_change_rejection(kind):
+    from eskit.ai.mcp_execution import execute_mcp_tool
+    from eskit.tests.test_mcp_execution import TOOL, registered
+
+    arguments = {
+        "non_object": [],
+        "non_finite": {"value": float("nan")},
+        "object": {"value": object()},
+        "cycle": {},
+    }[kind]
+    if kind == "cycle":
+        arguments["value"] = arguments
+    context, servers, manager = registered()
+    bus = EventBus()
+    events = []
+    bus.subscribe(events.append)
+    result = execute_mcp_tool(
+        context, servers, manager, TOOL, arguments, confirm=Mock(), events=EventEmitter(bus),
+    )
+    assert result.reason == ("argument_object_required" if kind == "non_object" else "invalid_json_arguments")
+    assert [event.data["arguments"] for event in events] == [None, None]
+    assert result.invocation_attempts == result.permitted_requests == 0
+    manager.get.assert_not_called()
+
+
+@pytest.mark.parametrize(("phase", "schema", "expected_path"), [
+    ("input", {"type": "object", "properties": {"value": {"type": "integer"}}}, ["value"]),
+    ("input", {"type": "object", "additionalProperties": {"type": "integer"}}, ["*"]),
+    ("authorization", None, None),
+])
+def test_invocation_rejection_retains_constraint_and_classified_authorization_only(
+    tmp_path, monkeypatch, capsys, phase, schema, expected_path,
+):
+    from eskit.clients.mcp_invocation import AuthorizationError
+
+    class SchemaWire(Wire):
+        def definition(self):
+            definition = super().definition()
+            if schema is not None:
+                definition["inputSchema"] = schema
+            return definition
+
+    if phase == "authorization":
+        monkeypatch.setattr("eskit.clients.mcp_client.MCPClient.prepare_invocation", Mock(
+            side_effect=AuthorizationError(CANARY),
+        ))
+    rows = []
+    wire = SchemaWire()
+    with wire.manager(monkeypatch):
+        arguments = '{"' + CANARY + '":"value"}' if expected_path == ["*"] else '{"value":"value"}'
+        assert cli(config_path(tmp_path), lambda *row: rows.append(row), arguments=arguments) == ExitCode.FAILURE
+    assert [name for name, _, _ in rows if name.startswith("tool.")] == [
+        "tool.call_started", "tool.invocation_started", "tool.invocation_completed", "tool.call_completed",
+    ]
+    rejected = next(data for name, data, _ in rows if name == "tool.invocation_completed")
+    execution = json.loads(capsys.readouterr().out)["execution"]
+    assert rejected["failure_stage"] == phase and rejected["status"] == execution["status"]
+    assert rejected["reason"] == execution["reason"]
+    assert rejected["invocation_attempts"] == rejected["permitted_requests"] == 0
+    assert rejected["client_duration_ms"] is None and rows[-1][1]["preflight_reason"] is None
+    if expected_path is not None:
+        assert rejected["constraint"] == "type" and rejected["field_path"] == expected_path
+    else:
+        assert rejected["reason"] == "authorization_rejected"
+    requested = next(data for name, data, _ in rows if name == "tool.invocation_started")
+    assert requested["arguments"] == json.loads(arguments)
+    assert requested["execution_mode"] == rejected["execution_mode"] == "sync"
+    assert rejected["arguments"] is None
+    assert all(CANARY not in repr(row) for row in rows if row[0] != "tool.invocation_started")
+    assert wire.calls == []
+    assert not any(name == "tool.confirmation_completed" for name, _, _ in rows)
+
+
+def test_cleanup_failure_follows_successful_tool_execution(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("eskit.clients.mcp_client._CLEANUP_SECONDS", 0.05)
+    wire = Wire(modern=False, case="cleanup_timeout")
+    rows = []
+    with wire.manager(monkeypatch):
+        assert cli(config_path(tmp_path, pre_confirmed=["echo"]), lambda *row: rows.append(row)) == ExitCode.FAILURE
+    assert json.loads(capsys.readouterr().out)["cleanup_reason"] == "client_cleanup_failed"
+    assert rows[-2][0] == "mcp.cleanup_completed" and rows[-2][1]["outcome"] == "failed"
+    assert rows[-1][0] == "tool.call_completed"
+    assert rows[-1][1]["manager_cleanup_reason"] == "client_cleanup_failed"
+    assert rows[-1][1]["execution_status"] == "success"
+    assert len(wire.calls) == 1
+
+
+def test_observer_interrupt_is_not_swallowed(tmp_path):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        cli(tmp_path / "unread", interrupt, arguments=CANARY)
+
+
+def test_unobserved_cli_calls_track_one_lifecycle_across_layers(tmp_path, monkeypatch, capsys):
+    from eskit.tool_lifecycle import ToolLifecycle
+
+    seen = []
+    lifecycles = []
+    init = ToolLifecycle.__init__
+    emit = EventEmitter._emit
+
+    def initialize(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        lifecycles.append(self)
+
+    def record(self, type_id, data, sources):
+        seen.append(data)
+        return emit(self, type_id, data, sources)
+
+    monkeypatch.setattr(ToolLifecycle, "__init__", initialize)
+    monkeypatch.setattr(EventEmitter, "_emit", record)
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    wire = Wire()
+    with wire.manager(monkeypatch):
+        assert cli(path, None) == ExitCode.SUCCESS
+        assert cli(path, None) == ExitCode.SUCCESS
+    assert len(lifecycles) == 2
+    assert {data["call_id"] for data in seen} == {lifecycle.call_id for lifecycle in lifecycles}
+    for lifecycle in lifecycles:
+        call = [data for data in seen if data["call_id"] == lifecycle.call_id]
+        assert call[0] == {
+            "call_id": lifecycle.call_id, "server_id": None, "tool_name": None, "implementation": "mcp",
+        }
+        assert call[-1]["exit_class"] == "success"
+        assert call[-1]["server_id"] == ID and call[-1]["tool_name"] == "echo"
+        invocation = next(fields for fields in call if "permitted_requests" in fields)
+        assert invocation["server_id"] == ID and invocation["tool_name"] == "echo"
+        assert invocation["duration_ms"] >= 0
+    assert len(wire.calls) == 2
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert all(json.loads(line)["status"] == "success" for line in output.out.splitlines())
+    assert len(output.out.splitlines()) == 2

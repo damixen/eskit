@@ -206,7 +206,7 @@ def test_disabled_restrictive_selection_blocks_unknown_and_mixed_ai_events(tmp_p
 
 def test_ai_config_uses_registered_mcp_provenance_for_trace(tmp_path, capsys, monkeypatch):
     handler = Mock(side_effect=lambda data: PassResult(
-        PassAction.MODIFY, {"details": {"outcome": "redacted"}}, records=(REDACTION,),
+        PassAction.MODIFY, {"outcome": "redacted"}, records=(REDACTION,),
     ))
     policies = registry(handler, DisclosureDestination.TRACE)
     path = config_file(tmp_path, {"hosts": [HOST], "mcp_servers": {ID: {**SERVER, "data_policy": PROFILE}}})
@@ -219,8 +219,8 @@ def test_ai_config_uses_registered_mcp_provenance_for_trace(tmp_path, capsys, mo
     records = [json.loads(line) for line in trace.read_text().splitlines()]
     transformed = [record for record in records if "transformation" in record]
     assert handler.call_count == len(transformed) == 4
-    assert all(record["data"]["details"] == {"outcome": "redacted"} for record in transformed)
-    assert all(call.args[0]["details"]["server_id"] == ID for call in handler.call_args_list)
+    assert all(record["data"] == {"outcome": "redacted"} for record in transformed)
+    assert all(call.args[0]["server_id"] == ID for call in handler.call_args_list)
     assert wire.calls == []
 
 

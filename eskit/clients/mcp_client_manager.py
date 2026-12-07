@@ -7,8 +7,9 @@ import re
 
 from anyio.from_thread import start_blocking_portal
 
-from eskit.clients.mcp_client import MCPClient, MCPClientError, MCPObserver
+from eskit.clients.mcp_client import MCPClient, MCPClientError
 from eskit.config.types import MCPServerConfig
+from eskit.events.generated import EventEmitter
 
 
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}")
@@ -22,9 +23,10 @@ class MCPClientManager:
     """
 
     def __init__(
-        self, servers: Mapping[str, MCPServerConfig], *, observe: MCPObserver | None = None
+        self, servers: Mapping[str, MCPServerConfig], *, events: EventEmitter | None = None, call_id: str | None = None
     ):
-        self._observe = observe
+        self._events = events if events is not None else EventEmitter()
+        self._call_id = call_id
         self._servers = servers
         self._clients: dict[str, MCPClient] = {}
         self._portal = None
@@ -42,11 +44,7 @@ class MCPClientManager:
 
         existing = self._clients.get(server_id)
         if existing is not None and existing.is_connected:
-            if self._observe:
-                self._observe("mcp.connection_completed", {
-                    "server_id": server_id, "attempt": 0, "outcome": "reused", "duration_ms": 0,
-                })
-            return existing
+            return existing.connect(events=self._events, call_id=self._call_id)
         self._clients.pop(server_id, None)
 
         def resolve(match: re.Match[str]) -> str:
@@ -77,11 +75,8 @@ class MCPClientManager:
                 ) from None
 
         client = MCPClient(server["url"], headers=headers, portal=self._portal, server_id=server_id)
-        def observe_connection(event, data):
-            self._observe(event, {"server_id": server_id, **data})
-
         try:
-            client.connect(observe=observe_connection if self._observe else None)
+            client.connect(events=self._events, call_id=self._call_id)
         except MCPClientError as failure:
             reason = failure.reason
             notes = getattr(failure, "__notes__", ())
@@ -160,11 +155,11 @@ class MCPClientManager:
             if interruption is None and not isinstance(error, Exception):
                 interruption = error
 
-        if had_runtime and self._observe:
+        if had_runtime:
             try:
-                self._observe("mcp.cleanup_completed", {
-                    "outcome": "failed" if failures else "closed", "clients": len(clients),
-                })
+                self._events.mcp_cleanup_completed(
+                    outcome="failed" if failures else "closed", clients=len(clients), call_id=self._call_id,
+                )
             except Exception:
                 failures.append("MCP cleanup outcome could not be recorded.")
 

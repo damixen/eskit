@@ -13,6 +13,8 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from eskit.clients import mcp_client, mcp_client_manager
 from eskit.clients.mcp_client import MCPClient, MCPClientError
 from eskit.clients.mcp_client_manager import MCPClientManager
+from eskit.events.generated import EventEmitter
+
 
 
 SECRET = "sensitive-fixture-value"
@@ -176,8 +178,8 @@ def test_borrowed_portal_survives_close(sdk):
 
 
 def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog):
-    observe = Mock()
-    with MCPClientManager({"a": server("a"), "b": server("b")}, observe=observe) as manager:
+    events = Mock(spec=EventEmitter)
+    with MCPClientManager({"a": server("a"), "b": server("b")}, events=events) as manager:
         assert not sdk.events
         a = manager.connect("a")
         sdk.barriers["https://b.example"] = RuntimeError(SECRET)
@@ -190,10 +192,19 @@ def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog)
         assert a.list_tools() is TOOLS
         del sdk.barriers["https://b.example"]
         b = manager.connect("b")
+        events.reset_mock()
+        before = list(sdk.events)
         assert b is manager.connect("b")
-        observe.assert_called_with("mcp.connection_completed", {
-            "server_id": "b", "attempt": 0, "outcome": "reused", "duration_ms": 0,
-        })
+        assert sdk.events == before
+        assert [call[0] for call in events.method_calls] == ["mcp_connection_started", "mcp_connection_completed"]
+        from eskit.data_policy import SourceKind, SourceRef
+
+        identity = {"server_id": "b", "call_id": None, "sources": (SourceRef(SourceKind.MCP_SERVER, "b"),)}
+        events.mcp_connection_started.assert_called_once_with(**identity)
+        completed = dict(events.mcp_connection_completed.call_args.kwargs)
+        assert completed.pop("duration_ms") >= 0
+        assert completed == {**identity, "attempts": 0, "outcome": "already_connected",
+                             "reason": None, "is_connected": True}
         manager.disconnect("a")
         manager.disconnect("a")
         assert b.list_tools() is TOOLS
@@ -307,10 +318,15 @@ def test_manager_closes_portal_after_first_connection_fails(sdk, caplog):
 def test_transient_connect_timeout_retries_after_cleanup(sdk, monkeypatch):
     url = "https://a.example"
     sdk.barriers[url] = mcp_client.httpx2.ConnectTimeout(SECRET)
-    observe = Mock()
+    events = Mock(spec=EventEmitter)
+
+    now = 0
+    monkeypatch.setattr(mcp_client, "monotonic", lambda: now)
 
     def wait(delay):
+        nonlocal now
         assert delay == 1
+        now += delay
         assert sdk.events[-2:] == [("http-close", None), ("portal-close", None)]
         assert not sdk.portal_threads[0].is_alive()
         del sdk.barriers[url]
@@ -318,12 +334,54 @@ def test_transient_connect_timeout_retries_after_cleanup(sdk, monkeypatch):
     monkeypatch.setattr(mcp_client, "sleep", wait)
     client = MCPClient(url)
     try:
-        client.connect(observe=observe)
+        client.connect(events=events)
         assert client.is_connected
-        assert [data["outcome"] for event, data in (call.args for call in observe.call_args_list)
-                if event == "mcp.connection_completed"] == ["connect_timeout", "connected"]
+        assert [call[0] for call in events.method_calls] == [
+            "mcp_connection_started", "mcp_connection_retry", "mcp_connection_completed",
+        ]
+        events.mcp_connection_retry.assert_called_once_with(
+            failed_attempt=1, reason="connect_timeout", delay_ms=1000, server_id=None, call_id=None, sources=(),
+        )
+        events.mcp_connection_completed.assert_called_once_with(
+            attempts=2, outcome="connected", reason=None, is_connected=True, duration_ms=1000,
+            server_id=None, call_id=None, sources=(),
+        )
+        events.reset_mock()
+        before = list(sdk.events)
+        assert client.connect(events=events, call_id="reuse") is client
+        assert sdk.events == before
+        events.mcp_connection_started.assert_called_once_with(server_id=None, call_id="reuse", sources=())
+        events.mcp_connection_completed.assert_called_once_with(
+            attempts=0, outcome="already_connected", reason=None, is_connected=True, duration_ms=0,
+            server_id=None, call_id="reuse", sources=(),
+        )
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("interrupted_during", ["setup", "backoff"])
+def test_connection_interrupt_completes_only_attempts_entered(monkeypatch, interrupted_during):
+    client = MCPClient("https://example.invalid")
+    events = Mock(spec=EventEmitter)
+    attempt = Mock(side_effect=(
+        KeyboardInterrupt() if interrupted_during == "setup"
+        else MCPClientError("fixture timeout", reason="connect_timeout")
+    ))
+    monkeypatch.setattr(client, "_connect_once", attempt)
+    wait = Mock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr(mcp_client, "sleep", wait)
+    with pytest.raises(KeyboardInterrupt):
+        client.connect(events=events)
+    attempt.assert_called_once()
+    assert wait.call_count == events.mcp_connection_retry.call_count == (interrupted_during == "backoff")
+    assert [call[0] for call in events.method_calls] == [
+        "mcp_connection_started",
+        *(["mcp_connection_retry"] if interrupted_during == "backoff" else []),
+        "mcp_connection_completed",
+    ]
+    completed = events.mcp_connection_completed.call_args.kwargs
+    assert completed["outcome"] == "interrupted" and completed["reason"] is None
+    assert completed["attempts"] == 1 and completed["is_connected"] is False
 
 
 @pytest.mark.parametrize(
@@ -346,15 +404,19 @@ def test_real_sdk_classifies_http_handshake_failures(monkeypatch, status, expect
         transport=httpx2.MockTransport(respond), **kwargs,
     ))
     monkeypatch.setattr(mcp_client, "sleep", Mock())
-    observe = Mock()
+    events = Mock(spec=EventEmitter)
     client = MCPClient("https://example.invalid")
     with pytest.raises(MCPClientError) as error:
-        client.connect(observe=observe)
+        client.connect(events=events)
     assert error.value.reason == reason
     assert not client.is_connected
     assert methods.count("server/discover") == expected_attempts
-    assert [data["outcome"] for event, data in (call.args for call in observe.call_args_list)
-            if event == "mcp.connection_completed"] == [reason] * expected_attempts
+    events.mcp_connection_completed.assert_called_once()
+    completed = events.mcp_connection_completed.call_args.kwargs
+    assert (completed["outcome"], completed["reason"], completed["attempts"], completed["is_connected"]) == (
+        "failed", reason, expected_attempts, False,
+    )
+    assert events.mcp_connection_retry.call_count == expected_attempts - 1
 
 
 @pytest.mark.parametrize("mode", ["output", "provider", "failure", "interrupt", "native"])
@@ -521,8 +583,8 @@ def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path,
     seen = []
 
     def record(data):
-        seen.append(data["details"]["server_id"])
-        return PassResult(PassAction.MODIFY, {"details": {"outcome": "fixture"}})
+        seen.append(data["server_id"])
+        return PassResult(PassAction.MODIFY, {"outcome": "fixture"})
 
     registry = PolicyRegistry((PolicyProfile(
         "fixture", (SimpleNamespace(process=record),), frozenset({DisclosureDestination.TRACE}),
@@ -544,6 +606,6 @@ def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path,
     assert seen == ["a"] * 4
     accepted = [record for record in records if "transformation" in record]
     assert len(accepted) == 4
-    assert all(record["data"] == {"details": {"outcome": "fixture"}} for record in accepted)
+    assert all(record["data"] == {"outcome": "fixture"} for record in accepted)
     aggregate = next(record for record in records if record["type"] == "mcp.cleanup_completed")
     assert aggregate["disclosure"]["reason"] == "unresolved_source" and aggregate["data"] == {}
