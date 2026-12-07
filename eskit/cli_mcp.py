@@ -258,15 +258,16 @@ def _run(args, *, policy_registry=None, lifecycle: ToolLifecycle, events: EventE
 def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitCode:
     from eskit.render.mcp import render_cli_outcome
 
-    lifecycle = ToolLifecycle()
+    lifecycle = ToolLifecycle(implementation="mcp")
     events = EventEmitter(bus if args.mcp_command == "call" else None, isolate_listener_errors=True)
-    events.tool_call_started(call_id=lifecycle.call_id, implementation="mcp")
+    events.tool_call_started(call_id=lifecycle.call_id, implementation=lifecycle.implementation)
     code, payload, diagnostic = _run(args, policy_registry=policy_registry, lifecycle=lifecycle, events=events)
     status = {ExitCode.SUCCESS: "success", ExitCode.FAILURE: "failure", ExitCode.CANCELED: "canceled"}[code]
     execution = payload.get("execution") or {}
     processing = payload.get("processing") or {}
     events.tool_call_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        implementation=lifecycle.implementation,
         exit_class=status, preflight_reason=payload.get("reason"), execution_status=execution.get("status"),
         processing_status=processing.get("status"), processing_reason=processing.get("reason"),
         cleanup_reason=execution.get("cleanup_reason"),

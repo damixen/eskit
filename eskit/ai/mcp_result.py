@@ -199,6 +199,10 @@ class _DeduplicateText:
         return PassResult(PassAction.MODIFY, replace(data, content=content))
 
 
+def can_process_mcp_result(execution: MCPExecutionResult) -> bool:
+    return execution.status in (MCPExecutionStatus.SUCCESS, MCPExecutionStatus.REMOTE_ERROR)
+
+
 def process_mcp_execution_result(
     execution: MCPExecutionResult,
     context: CompiledContext,
@@ -206,7 +210,7 @@ def process_mcp_execution_result(
     registered_tool_name: str,
 ) -> ExternalProcessingResult | None:
     """Process decoded results independently of the original execution outcome."""
-    if execution.status not in (MCPExecutionStatus.SUCCESS, MCPExecutionStatus.REMOTE_ERROR):
+    if not can_process_mcp_result(execution):
         return None
     try:
         binding = context.bindings.get(registered_tool_name)

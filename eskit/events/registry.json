@@ -211,7 +211,7 @@
                 "call_id": "str",
                 "server_id": "str | None",
                 "tool_name": "str | None",
-                "implementation": "str"
+                "implementation": "Literal[\"mcp\"]"
             },
             "keyword_only": true
         },
@@ -220,6 +220,7 @@
             "description": "Required tool confirmation completed",
             "parameters": {
                 "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "outcome": "str",
@@ -233,6 +234,7 @@
             "description": "Tool invocation started, before validation and authorization",
             "parameters": {
                 "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "arguments": "dict | None",
@@ -245,6 +247,7 @@
             "description": "Tool invocation outcome established",
             "parameters": {
                 "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "arguments": "dict | None",
@@ -269,6 +272,7 @@
             "description": "Tool call handling and cleanup completed",
             "parameters": {
                 "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "exit_class": "str",
@@ -287,6 +291,7 @@
             "description": "Required tool confirmation started",
             "parameters": {
                 "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "reason": "str"
@@ -302,6 +307,42 @@
                 "delay_ms": "int",
                 "server_id": "str | None",
                 "call_id": "str | None"
+            },
+            "keyword_only": true
+        },
+        "1031": {
+            "type": "tool.processing_started",
+            "description": "Tool result processing stage started",
+            "parameters": {
+                "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "stage": "Literal[\"post_invocation\", \"pre_disclosure\"]",
+                "destination": "str | None"
+            },
+            "keyword_only": true
+        },
+        "1032": {
+            "type": "tool.processing_completed",
+            "description": "Tool result processing stage completed",
+            "parameters": {
+                "call_id": "str",
+                "implementation": "Literal[\"mcp\"]",
+                "server_id": "str | None",
+                "tool_name": "str | None",
+                "stage": "Literal[\"post_invocation\", \"pre_disclosure\"]",
+                "destination": "str | None",
+                "status": "str",
+                "reason": "str | None",
+                "duration_ms": "int",
+                "modified": "bool",
+                "transformation_records": "list[dict[str, str]]",
+                "schema_preserved": "bool | None",
+                "input_content_count": "int | None",
+                "output_content_count": "int | None",
+                "input_has_structured_content": "bool | None",
+                "output_has_structured_content": "bool | None"
             },
             "keyword_only": true
         }

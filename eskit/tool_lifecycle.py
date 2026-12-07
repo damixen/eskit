@@ -1,7 +1,8 @@
-"""Correlation and authoritative source state for a single tool call."""
+"""Implementation identity, correlation, and provenance for a single tool call."""
 
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from eskit.data_policy import SourceKind, SourceRef
@@ -13,6 +14,7 @@ def elapsed_ms(start: float) -> int:
 
 @dataclass
 class ToolLifecycle:
+    implementation: Literal["mcp"] = field(kw_only=True)
     call_id: str = field(default_factory=lambda: uuid4().hex, init=False)
     started: float = field(default_factory=monotonic, init=False)
     source: SourceRef | None = None

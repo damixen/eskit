@@ -50,6 +50,8 @@ def test_registry_generation_preserves_existing_ids():
         1028: "tool.call_completed",
         1029: "tool.confirmation_started",
         1030: "mcp.connection_retry",
+        1031: "tool.processing_started",
+        1032: "tool.processing_completed",
     }
     generated = Path(__file__).resolve().parents[1] / "events" / "generated.py"
     assert generated.read_text() == generate(registry)
@@ -66,7 +68,7 @@ def test_non_call_command_does_not_publish_tool_events(tmp_path, capsys):
     assert received == []
 
 
-@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1031)])
+@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1033)])
 def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_id):
     definition = load_registry()["events"][str(event_id)]
     fields = definition["parameters"]
@@ -77,7 +79,12 @@ def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_
     bus = EventBus()
     received = []
     bus.subscribe(received.append)
-    values = {"str": "fixture", "int": 1, "bool": False, "list[str]": ["fixture"], 'Literal["sync"]': "sync"}
+    values = {
+        "str": "fixture", "int": 1, "bool": False, "list[str]": ["fixture"],
+        'Literal["mcp"]': "mcp", 'Literal["sync"]': "sync",
+        'Literal["post_invocation", "pre_disclosure"]': "post_invocation",
+        "list[dict[str, str]]": [{"operation": "redact", "reason": "privacy"}],
+    }
     required = {}
     expected = {}
     for name, field_type in fields.items():
@@ -131,6 +138,7 @@ def test_early_rejection_correlation_provenance_and_no_invocation(tmp_path, monk
     source = (SourceRef(SourceKind.MCP_SERVER, ID),) if mode in {"disabled", "tool", "discovery"} else ()
     assert tool_rows[1][2] == source
     assert tool_rows[1][1]["execution_status"] is None
+    assert all(fields["implementation"] == "mcp" for _, fields, _ in tool_rows)
     assert CANARY not in repr(rows)
 
 
@@ -159,10 +167,13 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
     assert names == [
         "tool.call_started", "mcp.tool_discovery_started", "mcp.connection_started",
         "mcp.connection_completed", "mcp.tool_discovery_completed",
-        "tool.invocation_started", "tool.invocation_completed", "mcp.cleanup_completed", "tool.call_completed",
+        "tool.invocation_started", "tool.invocation_completed",
+        "tool.processing_started", "tool.processing_completed",
+        "tool.processing_started", "tool.processing_completed", "mcp.cleanup_completed", "tool.call_completed",
     ]
     details = [event.data for event in rows]
     assert len({info["call_id"] for info in details}) == 1
+    assert all(data["implementation"] == "mcp" for name, data in zip(names, details) if name.startswith("tool."))
     completed = details[names.index("tool.invocation_completed")]
     assert details[names.index("tool.invocation_started")]["arguments"] == {"value": "requested value"}
     assert completed["arguments"] == {"value": "requested value"}
@@ -172,6 +183,16 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
     assert completed["failure_stage"] is None and details[-1]["preflight_reason"] is None
     assert completed["duration_ms"] >= completed["client_duration_ms"] >= 0
     assert details[-1]["processing_status"] == "accepted"
+    stages = [event for event, name in zip(rows, names) if name == "tool.processing_completed"]
+    assert [(event.data["stage"], event.data["destination"]) for event in stages] == [
+        ("post_invocation", None), ("pre_disclosure", "cli_result"),
+    ]
+    for stage in stages:
+        assert stage.sources == rows[-1].sources
+        assert stage.data["status"] == "accepted" and stage.data["reason"] is None
+        assert stage.data["modified"] is False and stage.data["transformation_records"] == []
+        assert stage.data["input_content_count"] == stage.data["output_content_count"] == 1
+        assert stage.data["input_has_structured_content"] is stage.data["output_has_structured_content"]
     assert all(info["duration_ms"] >= 0 for info in details if "duration_ms" in info)
     assert rows[0].sources == rows[-2].sources == ()
     assert rows[-1].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
@@ -197,6 +218,7 @@ def test_confirmation_emits_disposition_once(tmp_path, monkeypatch, capsys, answ
     ]
     started, decision, invocation = (fields for _, fields in stages[1:])
     assert stages[0][1]["execution_mode"] == invocation["execution_mode"] == "sync"
+    assert all(fields["implementation"] == "mcp" for _, fields in stages)
     assert started["reason"] == decision["reason"] == "strict_default"
     assert decision["outcome"] == disposition
     assert len(wire.calls) == (disposition == "approved")
@@ -205,6 +227,7 @@ def test_confirmation_emits_disposition_once(tmp_path, monkeypatch, capsys, answ
         assert invocation["reason"] == "confirmation_not_granted" and invocation["failure_stage"] == "confirmation"
         assert invocation["invocation_attempts"] == invocation["permitted_requests"] == 0
         assert invocation["client_duration_ms"] is None and invocation["arguments"] is None
+        assert not any(name.startswith("tool.processing_") for name, _, _ in rows)
     assert CANARY not in repr(rows)
 
 
@@ -236,7 +259,145 @@ def test_invocation_and_final_status_are_distinct(tmp_path, monkeypatch, capsys,
     assert final["processing_status"] == processing and final["processing_reason"] == reason
     assert outcome["invocation_attempts"] == outcome["permitted_requests"] == len(wire.calls) == 1
     assert outcome.get("protocol_error_code") == (-32021 if case == "protocol" else None)
+    stages = [(data["stage"], data["status"], data["reason"]) for name, data, _ in rows
+              if name == "tool.processing_completed"]
+    assert stages == {
+        "remote_error": [("post_invocation", "accepted", None), ("pre_disclosure", "accepted", None)],
+        "schema": [("post_invocation", "blocked", "output_schema_mismatch")],
+        "timeout": [],
+        "protocol": [],
+        "disclosure": [("post_invocation", "accepted", None), ("pre_disclosure", "blocked", "disclosure_blocked")],
+    }[case]
     assert CANARY not in repr(rows)
+
+
+def test_processing_metrics_records_and_trace_policy(monkeypatch):
+    from dataclasses import replace
+
+    from mcp.types import CallToolResult, TextContent
+
+    from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
+    from eskit.clients.mcp_invocation import InvocationOutcome
+    from eskit.events.disclosure import EventDisclosure
+    from eskit.processing import TransformationOperation, TransformationReason, TransformationRecord
+    from eskit.tests.test_mcp_execution import TOOL, registered
+
+    context, servers, manager = registered()
+    raw = CallToolResult(
+        content=[TextContent(type="text", text=json.dumps({"private": CANARY}))],
+        structured_content={"private": CANARY},
+    )
+    manager.get.return_value.invoke_authorized.return_value = InvocationOutcome(permitted_requests=1, raw_result=raw)
+    source = SourceRef(SourceKind.MCP_SERVER, "a__b")
+    record = TransformationRecord(TransformationOperation.OMIT, TransformationReason.PRIVACY)
+
+    def omit(data):
+        return PassResult(PassAction.MODIFY, replace(data, structured_content=None), records=(record,))
+
+    def redact_metric(data):
+        return PassResult(PassAction.MODIFY, {**data, "output_content_count": None})
+
+    policies = PolicyRegistry((
+        PolicyProfile("result_fixture", (SimpleNamespace(process=omit),), frozenset({DisclosureDestination.CLI_RESULT})),
+        PolicyProfile("trace_fixture", (SimpleNamespace(process=redact_metric),), frozenset({DisclosureDestination.TRACE})),
+    ))
+    disclosure = EventDisclosure(registry=policies, selections={source: "trace_fixture"})
+    registry = EventRegistry()
+    bus = EventBus()
+    processing, views = [], []
+
+    def receive(event):
+        name = registry.get_type(event.type_id)
+        if name == "tool.processing_completed":
+            processing.append(event)
+            views.append(disclosure.disclose(event, name, DisclosureDestination.TRACE))
+
+    bus.subscribe(receive)
+    starts = iter([1, 4])
+    monkeypatch.setattr("eskit.ai.mcp_invocation.monotonic", lambda: next(starts))
+
+    def duration(start):
+        return {1: 2000, 4: 1000}[start]
+
+    monkeypatch.setattr("eskit.ai.mcp_invocation.elapsed_ms", duration)
+    result = execute_and_process_mcp_tool(
+        context, servers, manager, TOOL, {"data": {"count": 2}}, confirm=lambda _: True,
+        disclosure_registry=policies, disclosure_selections={source: "result_fixture"}, events=EventEmitter(bus),
+    )
+    source_event, disclosed_event = processing
+    assert len(views) == 2 and all(view.modified and view.data["output_content_count"] is None for view in views)
+    assert source_event.sources == disclosed_event.sources == (source,)
+    first, second = source_event.data, disclosed_event.data
+    assert first["duration_ms"] == 2000 and second["duration_ms"] == 1000
+    assert first["modified"] and first["transformation_records"] == []
+    assert first["input_content_count"] == 1 and first["output_content_count"] == 0
+    assert first["input_has_structured_content"] and first["output_has_structured_content"]
+    assert second["modified"] and second["transformation_records"] == [{"operation": "omit", "reason": "privacy"}]
+    assert second["input_content_count"] == second["output_content_count"] == 0
+    assert second["input_has_structured_content"] and second["output_has_structured_content"] is False
+    assert second["schema_preserved"] is result.transformation.schema_preserved is None
+    assert result.processing.data.structured_content is None and result.execution.raw_result is None
+    assert CANARY not in repr([first, second])
+    assert raw.structured_content == {"private": CANARY}
+
+
+@pytest.mark.parametrize(("stage", "interrupt"), [
+    ("post_invocation", False), ("pre_disclosure", False), ("post_invocation", True), ("pre_disclosure", True),
+])
+def test_processing_failure_or_interrupt(stage, interrupt, monkeypatch):
+    from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
+    from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
+    from eskit.tests.test_mcp_execution import TOOL, registered
+
+    context, servers, manager = registered()
+    client = manager.get.return_value
+    if stage == "post_invocation" and interrupt:
+        monkeypatch.setattr("eskit.ai.mcp_invocation.process_mcp_execution_result", Mock(side_effect=KeyboardInterrupt))
+    elif stage == "post_invocation":
+        monkeypatch.setattr("eskit.ai.mcp_invocation.execute_mcp_tool", Mock(return_value=MCPExecutionResult(
+            MCPExecutionStatus.SUCCESS, server_id="a__b", remote_tool_name="echo",
+        )))
+
+    def fail(data):
+        if interrupt:
+            raise KeyboardInterrupt
+        raise RuntimeError(CANARY)
+
+    profile = PolicyProfile("fixture", (SimpleNamespace(process=fail),), frozenset({DisclosureDestination.CLI_RESULT}))
+    bus = EventBus()
+    rows = []
+    bus.subscribe(rows.append)
+
+    def run():
+        return execute_and_process_mcp_tool(
+            context, servers, manager, TOOL, {"data": {"count": 2}}, confirm=lambda _: True,
+            disclosure_registry=PolicyRegistry((profile,)),
+            disclosure_selections={SourceRef(SourceKind.MCP_SERVER, "a__b"): profile.name},
+            events=EventEmitter(bus),
+        )
+
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        result = run()
+        assert result.processing.reason == ("missing_sdk_result" if stage == "post_invocation" else "disclosure_failed")
+
+    registry = EventRegistry()
+    stages = [(registry.get_type(row.type_id), row.data) for row in rows if "stage" in row.data]
+    expected = [("tool.processing_started", "post_invocation")]
+    if stage == "pre_disclosure":
+        expected += [("tool.processing_completed", "post_invocation"), ("tool.processing_started", "pre_disclosure")]
+    if not interrupt:
+        expected += [("tool.processing_completed", stage)]
+        outcome = stages[-1][1]
+        assert outcome["status"] == "failed" and outcome["reason"] == result.processing.reason
+        assert outcome["output_content_count"] is outcome["output_has_structured_content"] is None
+        if stage == "post_invocation":
+            assert outcome["input_content_count"] is outcome["input_has_structured_content"] is None
+    assert [(name, data["stage"]) for name, data in stages] == expected
+    assert CANARY not in repr(stages)
+    assert client.invoke_authorized.call_count == (stage == "pre_disclosure" or interrupt)
 
 
 def test_guard_rejection_and_observer_failure_do_not_change_request_or_outcome(tmp_path, monkeypatch, capsys):
@@ -392,7 +553,7 @@ def test_argument_snapshots_are_detached_and_subject_to_trace_policy():
     bus.subscribe(collect)
     result = execute_mcp_tool(
         context, servers, manager, TOOL, arguments, confirm=confirm,
-        lifecycle=ToolLifecycle(source=source, tool_name="echo"), events=EventEmitter(bus),
+        lifecycle=ToolLifecycle(implementation="mcp", source=source, tool_name="echo"), events=EventEmitter(bus),
     )
     client.prepare_invocation.call_args.args[-1]["data"]["count"] = 100
     result.effective_arguments["data"]["count"] = 101

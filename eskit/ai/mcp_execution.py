@@ -102,11 +102,12 @@ def execute_mcp_tool(
     events: EventEmitter | None = None,
 ) -> MCPExecutionResult:
     if lifecycle is None:
-        lifecycle = ToolLifecycle()
+        lifecycle = ToolLifecycle(implementation="mcp")
     events = events if events is not None else EventEmitter()
     execution_mode = "sync"
     events.tool_invocation_started(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        implementation=lifecycle.implementation,
         arguments=_snapshot_arguments(arguments), execution_mode=execution_mode,
         sources=lifecycle.sources,
     )
@@ -115,6 +116,7 @@ def execute_mcp_tool(
                                confirm=confirm, lifecycle=lifecycle, events=events)
     events.tool_invocation_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+        implementation=lifecycle.implementation,
         status=result.status.value, reason=result.reason, failure_stage=result.failure_stage,
         constraint=result.constraint, field_path=result.field_path,
         invocation_attempts=result.invocation_attempts, permitted_requests=result.permitted_requests,
@@ -243,6 +245,7 @@ def _execute_mcp_tool(
         request = MCPConfirmationRequest(display, definition.name if destructive else None)
         events.tool_confirmation_started(
             call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+            implementation=lifecycle.implementation,
             reason=decision.reason, sources=lifecycle.sources,
         )
         confirmation_started = monotonic()
@@ -253,6 +256,7 @@ def _execute_mcp_tool(
 
         events.tool_confirmation_completed(
             call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
+            implementation=lifecycle.implementation,
             outcome="approved" if approved else "denied",
             reason=decision.reason, duration_ms=elapsed_ms(confirmation_started), sources=lifecycle.sources,
         )

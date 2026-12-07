@@ -39,6 +39,8 @@ TOOL_INVOCATION_COMPLETED = 1027
 TOOL_CALL_COMPLETED = 1028
 TOOL_CONFIRMATION_STARTED = 1029
 MCP_CONNECTION_RETRY = 1030
+TOOL_PROCESSING_STARTED = 1031
+TOOL_PROCESSING_COMPLETED = 1032
 
 class EventEmitter:
     def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
@@ -460,7 +462,7 @@ class EventEmitter:
         call_id: str,
         server_id: str | None = None,
         tool_name: str | None = None,
-        implementation: str,
+        implementation: Literal["mcp"],
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -478,6 +480,7 @@ class EventEmitter:
         self,
         *,
         call_id: str,
+        implementation: Literal["mcp"],
         server_id: str | None = None,
         tool_name: str | None = None,
         outcome: str,
@@ -489,6 +492,7 @@ class EventEmitter:
             TOOL_CONFIRMATION_COMPLETED,
             {
                 "call_id": call_id,
+                "implementation": implementation,
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "outcome": outcome,
@@ -502,6 +506,7 @@ class EventEmitter:
         self,
         *,
         call_id: str,
+        implementation: Literal["mcp"],
         server_id: str | None = None,
         tool_name: str | None = None,
         arguments: dict | None = None,
@@ -512,6 +517,7 @@ class EventEmitter:
             TOOL_INVOCATION_STARTED,
             {
                 "call_id": call_id,
+                "implementation": implementation,
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "arguments": arguments,
@@ -524,6 +530,7 @@ class EventEmitter:
         self,
         *,
         call_id: str,
+        implementation: Literal["mcp"],
         server_id: str | None = None,
         tool_name: str | None = None,
         arguments: dict | None = None,
@@ -546,6 +553,7 @@ class EventEmitter:
             TOOL_INVOCATION_COMPLETED,
             {
                 "call_id": call_id,
+                "implementation": implementation,
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "arguments": arguments,
@@ -570,6 +578,7 @@ class EventEmitter:
         self,
         *,
         call_id: str,
+        implementation: Literal["mcp"],
         server_id: str | None = None,
         tool_name: str | None = None,
         exit_class: str,
@@ -586,6 +595,7 @@ class EventEmitter:
             TOOL_CALL_COMPLETED,
             {
                 "call_id": call_id,
+                "implementation": implementation,
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "exit_class": exit_class,
@@ -604,6 +614,7 @@ class EventEmitter:
         self,
         *,
         call_id: str,
+        implementation: Literal["mcp"],
         server_id: str | None = None,
         tool_name: str | None = None,
         reason: str,
@@ -613,6 +624,7 @@ class EventEmitter:
             TOOL_CONFIRMATION_STARTED,
             {
                 "call_id": call_id,
+                "implementation": implementation,
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "reason": reason,
@@ -638,6 +650,74 @@ class EventEmitter:
                 "delay_ms": delay_ms,
                 "server_id": server_id,
                 "call_id": call_id,
+            },
+            sources=sources,
+        )
+
+    def tool_processing_started(
+        self,
+        *,
+        call_id: str,
+        implementation: Literal["mcp"],
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        stage: Literal["post_invocation", "pre_disclosure"],
+        destination: str | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_PROCESSING_STARTED,
+            {
+                "call_id": call_id,
+                "implementation": implementation,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "stage": stage,
+                "destination": destination,
+            },
+            sources=sources,
+        )
+
+    def tool_processing_completed(
+        self,
+        *,
+        call_id: str,
+        implementation: Literal["mcp"],
+        server_id: str | None = None,
+        tool_name: str | None = None,
+        stage: Literal["post_invocation", "pre_disclosure"],
+        destination: str | None = None,
+        status: str,
+        reason: str | None = None,
+        duration_ms: int,
+        modified: bool,
+        transformation_records: list[dict[str, str]],
+        schema_preserved: bool | None = None,
+        input_content_count: int | None = None,
+        output_content_count: int | None = None,
+        input_has_structured_content: bool | None = None,
+        output_has_structured_content: bool | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            TOOL_PROCESSING_COMPLETED,
+            {
+                "call_id": call_id,
+                "implementation": implementation,
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "stage": stage,
+                "destination": destination,
+                "status": status,
+                "reason": reason,
+                "duration_ms": duration_ms,
+                "modified": modified,
+                "transformation_records": transformation_records,
+                "schema_preserved": schema_preserved,
+                "input_content_count": input_content_count,
+                "output_content_count": output_content_count,
+                "input_has_structured_content": input_has_structured_content,
+                "output_has_structured_content": output_has_structured_content,
             },
             sources=sources,
         )

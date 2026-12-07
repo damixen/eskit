@@ -11,6 +11,7 @@ TYPE_MAP = {
     "str": "str",
     "dict": "dict",
     "Any": "Any",
+    'Literal["mcp"]': 'Literal["mcp"]',
     'Literal["sync"]': 'Literal["sync"]',
     "int": "int",
     "bool": "bool",
@@ -18,6 +19,9 @@ TYPE_MAP = {
     "list[str]": "list[str]",
     "str | None": "str | None",
     "int | None": "int | None",
+    "bool | None": "bool | None",
+    "list[dict[str, str]]": "list[dict[str, str]]",
+    'Literal["post_invocation", "pre_disclosure"]': 'Literal["post_invocation", "pre_disclosure"]',
     "dict | None": "dict | None",
     "list[str | int] | None": "list[str | int] | None",
 }
