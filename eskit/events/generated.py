@@ -41,6 +41,8 @@ TOOL_CONFIRMATION_STARTED = 1029
 MCP_CONNECTION_RETRY = 1030
 TOOL_PROCESSING_STARTED = 1031
 TOOL_PROCESSING_COMPLETED = 1032
+MCP_PROGRESS_RECEIVED = 1033
+MCP_PROGRESS_DROPPED = 1034
 
 class EventEmitter:
     def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
@@ -770,6 +772,58 @@ class EventEmitter:
                 "input_has_structured_content": input_has_structured_content,
                 "output_has_structured_content": output_has_structured_content,
                 "data_policy": data_policy,
+            },
+            sources=sources,
+        )
+
+    def mcp_progress_received(
+        self,
+        *,
+        server_id: str,
+        tool_name: str,
+        call_id: str,
+        progress: float,
+        total: float | None = None,
+        message: str | None = None,
+        receipt_offset_ms: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROGRESS_RECEIVED,
+            {
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "call_id": call_id,
+                "progress": progress,
+                "total": total,
+                "message": message,
+                "receipt_offset_ms": receipt_offset_ms,
+            },
+            sources=sources,
+        )
+
+    def mcp_progress_dropped(
+        self,
+        *,
+        server_id: str,
+        tool_name: str,
+        call_id: str,
+        dropped_count: int,
+        queue_full: int,
+        oversized: int,
+        invalid: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROGRESS_DROPPED,
+            {
+                "server_id": server_id,
+                "tool_name": tool_name,
+                "call_id": call_id,
+                "dropped_count": dropped_count,
+                "queue_full": queue_full,
+                "oversized": oversized,
+                "invalid": invalid,
             },
             sources=sources,
         )

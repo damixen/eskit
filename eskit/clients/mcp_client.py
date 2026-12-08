@@ -269,10 +269,10 @@ class MCPClient:
     def prepare_invocation(self, registration, tool, arguments):
         return self._guard.prepare(self._client.protocol_version, registration, tool, arguments)
 
-    def invoke_authorized(self, authorization) -> InvocationOutcome:
+    def invoke_authorized(self, authorization, **progress_options) -> InvocationOutcome:
         if not self.is_connected:
             return InvocationOutcome("request_not_sent")
-        return self._guard.invoke_blocking(self._portal, self._client, authorization)
+        return self._guard.invoke_blocking(self._portal, self._client, authorization, **progress_options)
 
     def _call(self, operation, call):
         if self._client is None:

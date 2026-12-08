@@ -1,8 +1,10 @@
 """SDK framing and the final HTTP request check for controlled MCP invocation."""
 
+from concurrent.futures import wait
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
+from threading import Event
 from uuid import uuid4
 
 import httpx2
@@ -266,7 +268,7 @@ class InvocationGuard:
         except Exception:
             return None, None
 
-    async def invoke(self, sdk, auth, state) -> InvocationOutcome:
+    async def invoke(self, sdk, auth, state, **request_options) -> InvocationOutcome:
         self._consumed.add(auth.invocation_id)
         token = _SCOPE.set(state)
         try:
@@ -275,6 +277,7 @@ class InvocationGuard:
                     name=auth.tool_name, arguments=json.loads(auth.arguments_json),
                 )),
                 _RESULT,
+                **request_options,
             )
         except MCPError as error:
             if state.violation:
@@ -311,14 +314,57 @@ class InvocationGuard:
             return InvocationOutcome("unsupported_result_type", state.permitted)
         return InvocationOutcome(permitted_requests=state.permitted, raw_result=result)
 
-    def invoke_blocking(self, portal, sdk, auth) -> InvocationOutcome:
+    def invoke_blocking(self, portal, sdk, auth, *, progress=None, publish=None, invalidate=None) -> InvocationOutcome:
         if self.invalidated or auth.catalog != self.catalog:
             return InvocationOutcome("stale_registration")
         if auth.invocation_id in self._consumed:
             return InvocationOutcome("authorization_consumed")
         state = _Accounting(self, auth)
+        if progress is None:
+            return self._invocation_result(lambda: portal.call(self.invoke, sdk, auth, state), state)
+
+        stopped = Event()
+
+        async def invoke_with_progress():
+            try:
+                return await self.invoke(sdk, auth, state, progress_callback=progress.receive)
+            finally:
+                progress.close()
+                stopped.set()
+
+        future = None
         try:
-            return portal.call(self.invoke, sdk, auth, state)
+            future = portal.start_task_soon(invoke_with_progress)
+            while not future.done():
+                publish(False)
+                wait((future,), timeout=0.02)
+            progress.close()
+            publish(True)
+            return self._invocation_result(future.result, state)
+        except BaseException as primary:
+            progress.close()
+            pending = future is None or not future.done()
+            try:
+                if future is not None and pending:
+                    future.cancel()
+                confirmed = stopped.is_set() or (pending and stopped.wait(0.5))
+            except BaseException:
+                confirmed = False
+                primary.add_note("MCP invocation cancellation could not be confirmed.")
+            # The SDK transport can own the POST separately from the request task.
+            if not confirmed or (pending and state.permitted):
+                state.active = False
+                self.invalidated = True
+                try:
+                    if invalidate() is not None:
+                        primary.add_note("MCP connection cleanup failed after interruption.")
+                except BaseException:
+                    primary.add_note("MCP connection cleanup failed after interruption.")
+            raise
+
+    def _invocation_result(self, get_result, state) -> InvocationOutcome:
+        try:
+            return get_result()
         except (RuntimeError, OSError, httpx2.TransportError, ExceptionGroup) as error:
             if state.violation:
                 return InvocationOutcome(state.violation, state.permitted, guard_rejected=True)

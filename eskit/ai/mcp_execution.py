@@ -17,6 +17,7 @@ from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_error_diagnostics import ExternalError, ResponseDiagnostic
 from eskit.clients.mcp_invocation import AuthorizationError
 from eskit.clients.mcp_policy import ConfirmationDecision, evaluate_mcp_confirmation
+from eskit.clients.mcp_progress import ProgressCollector
 from eskit.data_policy import PASSTHROUGH, SourceKind, SourceRef
 from eskit.events.generated import EventEmitter
 from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
@@ -112,6 +113,7 @@ def execute_mcp_tool(
     lifecycle: ToolLifecycle | None = None,
     events: EventEmitter | None = None,
     disclosure_selections: Mapping[SourceRef, str] | None = None,
+    progress: bool = False,
 ) -> MCPExecutionResult:
     if lifecycle is None:
         lifecycle = ToolLifecycle(implementation="mcp")
@@ -129,7 +131,8 @@ def execute_mcp_tool(
     started = monotonic()
     result = _execute_mcp_tool(context, servers, manager, tool_name, arguments,
                                confirm=confirm, lifecycle=lifecycle, events=events,
-                               disclosure_selections=disclosure_selections)
+                               disclosure_selections=disclosure_selections,
+                               progress=ProgressCollector(started) if progress else None)
     events.tool_invocation_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
         implementation=lifecycle.implementation,
@@ -159,6 +162,7 @@ def _execute_mcp_tool(
     lifecycle: ToolLifecycle,
     events: EventEmitter,
     disclosure_selections: Mapping[SourceRef, str] | None,
+    progress: ProgressCollector | None,
 ) -> MCPExecutionResult:
     binding = context.bindings.get(tool_name)
     policy, data_policy = None, None
@@ -290,7 +294,34 @@ def _execute_mcp_tool(
 
     effective_arguments = _snapshot_arguments(submitted)
     client_started = monotonic()
-    invocation = client.invoke_authorized(authorization)
+    if progress is None:
+        invocation = client.invoke_authorized(authorization)
+    else:
+        def publish(final: bool) -> None:
+            batch = progress.drain()
+            while batch:
+                for record in batch:
+                    events.mcp_progress_received(
+                        call_id=lifecycle.call_id, server_id=binding.server_id, tool_name=binding.remote_tool_name,
+                        progress=record.progress, total=record.total, message=record.message,
+                        receipt_offset_ms=record.receipt_offset_ms, sources=lifecycle.sources,
+                    )
+                if not final:
+                    return
+                batch = progress.drain()
+            if final:
+                dropped_count = progress.queue_full + progress.oversized + progress.invalid
+                if dropped_count:
+                    events.mcp_progress_dropped(
+                        call_id=lifecycle.call_id, server_id=binding.server_id, tool_name=binding.remote_tool_name,
+                        dropped_count=dropped_count, queue_full=progress.queue_full,
+                        oversized=progress.oversized, invalid=progress.invalid, sources=lifecycle.sources,
+                    )
+
+        invocation = client.invoke_authorized(
+            authorization, progress=progress, publish=publish,
+            invalidate=lambda: manager.invalidate(binding.server_id, client),
+        )
     client_fields = {
         "invocation_attempts": 1,
         "client_duration_ms": elapsed_ms(client_started),

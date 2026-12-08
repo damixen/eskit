@@ -34,7 +34,7 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             command, help=help_text, description=help_text,
             parents=[] if command == "list" else [trace_options],
         )
-        parser.set_defaults(function=cmd_mcp)
+        parser.set_defaults(function=cmd_mcp, progress=False)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
         parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
         if command == "list":
@@ -44,6 +44,7 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
         if command in ("show", "call"):
             parser.add_argument("tool", help="Exact original remote tool name.")
         if command == "call":
+            parser.add_argument("--progress", action="store_true", help="Display progress during tool execution.")
             parser.add_argument(
                 "-d", "--debug", dest="mcp_debug", action="store_true",
                 help="Write bounded MCP response diagnostics to stderr.",
@@ -183,6 +184,7 @@ def _run_remote(
         snapshot, servers, manager, generated, submitted,
         confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
         disclosure_registry=policy_registry, disclosure_selections=selections, lifecycle=lifecycle, events=events,
+        progress=args.progress,
     )
     if args.mcp_debug and invocation.execution.diagnostic is not None:
         from eskit.render.mcp import render_response_diagnostic
@@ -285,18 +287,29 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
 
     submitted, policies, servers, selections = prepared
     tracer = None
-    if args.trace:
-        from eskit.events.ai_tracer import AITracer
+    progress_listener = None
+    if args.trace or args.progress:
         from eskit.events.disclosure import EventDisclosure
         from eskit.events.registry import EventRegistry
 
         if bus is None:
             bus = EventBus()
+        registry = EventRegistry()
+        disclosure = EventDisclosure(registry=policies, selections=selections)
+
+    if args.progress:
+        from eskit.events.mcp_progress_listener import MCPProgressListener
+
+        progress_listener = MCPProgressListener(sys.stderr if args.json else sys.stdout, registry, disclosure)
+        bus.subscribe(progress_listener)
+
+    if args.trace:
+        from eskit.events.ai_tracer import AITracer
+
         try:
             tracer = AITracer(
                 bus.flow_id, Path(args.trace_path) if args.trace_path else None,
-                registry=EventRegistry(),
-                disclosure=EventDisclosure(registry=policies, selections=selections),
+                registry=registry, disclosure=disclosure,
             )
         except Exception:
             with suppress(OSError, ValueError):
@@ -313,5 +326,7 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
     finally:
         if tracer is not None:
             bus.unsubscribe(tracer)
+        if progress_listener is not None:
+            bus.unsubscribe(progress_listener)
 
     return _render_outcome(*outcome, as_json=args.json)

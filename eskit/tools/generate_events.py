@@ -15,6 +15,7 @@ TYPE_MAP = {
     'Literal["sync"]': 'Literal["sync"]',
     "int": "int",
     "float": "float",
+    "float | None": "float | None",
     "list[str] | None": "list[str] | None",
     "list[dict] | None": "list[dict] | None",
     "bool": "bool",

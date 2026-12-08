@@ -371,6 +371,34 @@
                 "data_policy": "str | None"
             },
             "keyword_only": true
+        },
+        "1033": {
+            "type": "mcp.progress_received",
+            "description": "Request-correlated MCP progress received",
+            "parameters": {
+                "server_id": "str",
+                "tool_name": "str",
+                "call_id": "str",
+                "progress": "float",
+                "total": "float | None",
+                "message": "str | None",
+                "receipt_offset_ms": "int"
+            },
+            "keyword_only": true
+        },
+        "1034": {
+            "type": "mcp.progress_dropped",
+            "description": "Local MCP progress collector dropped records",
+            "parameters": {
+                "server_id": "str",
+                "tool_name": "str",
+                "call_id": "str",
+                "dropped_count": "int",
+                "queue_full": "int",
+                "oversized": "int",
+                "invalid": "int"
+            },
+            "keyword_only": true
         }
     }
 }
