@@ -335,6 +335,11 @@ class EventEmitter:
         *,
         server_id: str | None = None,
         call_id: str | None = None,
+        server_origin: str | None = None,
+        server_url: str | None = None,
+        transport: str,
+        sdk_mode: str,
+        timeout_seconds: float,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -342,6 +347,11 @@ class EventEmitter:
             {
                 "server_id": server_id,
                 "call_id": call_id,
+                "server_origin": server_origin,
+                "server_url": server_url,
+                "transport": transport,
+                "sdk_mode": sdk_mode,
+                "timeout_seconds": timeout_seconds,
             },
             sources=sources,
         )
@@ -356,6 +366,14 @@ class EventEmitter:
         duration_ms: int,
         server_id: str | None = None,
         call_id: str | None = None,
+        server_origin: str | None = None,
+        server_url: str | None = None,
+        transport: str,
+        sdk_mode: str,
+        timeout_seconds: float,
+        protocol_version: str | None = None,
+        server_name: str | None = None,
+        server_version: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -368,6 +386,14 @@ class EventEmitter:
                 "duration_ms": duration_ms,
                 "server_id": server_id,
                 "call_id": call_id,
+                "server_origin": server_origin,
+                "server_url": server_url,
+                "transport": transport,
+                "sdk_mode": sdk_mode,
+                "timeout_seconds": timeout_seconds,
+                "protocol_version": protocol_version,
+                "server_name": server_name,
+                "server_version": server_version,
             },
             sources=sources,
         )
@@ -378,6 +404,11 @@ class EventEmitter:
         server_id: str,
         call_id: str | None = None,
         max_tools: int,
+        server_origin: str | None = None,
+        server_url: str | None = None,
+        transport: str,
+        include: list[str] | None = None,
+        exclude: list[str],
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -386,6 +417,11 @@ class EventEmitter:
                 "server_id": server_id,
                 "call_id": call_id,
                 "max_tools": max_tools,
+                "server_origin": server_origin,
+                "server_url": server_url,
+                "transport": transport,
+                "include": include,
+                "exclude": exclude,
             },
             sources=sources,
         )
@@ -404,6 +440,7 @@ class EventEmitter:
         missing_includes: list[str],
         termination: str,
         duration_ms: int,
+        selected_tools: list[dict] | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -420,6 +457,7 @@ class EventEmitter:
                 "missing_includes": missing_includes,
                 "termination": termination,
                 "duration_ms": duration_ms,
+                "selected_tools": selected_tools,
             },
             sources=sources,
         )
@@ -511,6 +549,8 @@ class EventEmitter:
         tool_name: str | None = None,
         arguments: dict | None = None,
         execution_mode: Literal["sync"],
+        policy: str | None = None,
+        data_policy: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -522,6 +562,8 @@ class EventEmitter:
                 "tool_name": tool_name,
                 "arguments": arguments,
                 "execution_mode": execution_mode,
+                "policy": policy,
+                "data_policy": data_policy,
             },
             sources=sources,
         )
@@ -547,6 +589,10 @@ class EventEmitter:
         cleanup_reason: str | None = None,
         client_duration_ms: int | None = None,
         execution_mode: Literal["sync"],
+        policy: str | None = None,
+        data_policy: str | None = None,
+        confirmation_required: bool | None = None,
+        confirmation_reason: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -570,6 +616,10 @@ class EventEmitter:
                 "cleanup_reason": cleanup_reason,
                 "client_duration_ms": client_duration_ms,
                 "execution_mode": execution_mode,
+                "policy": policy,
+                "data_policy": data_policy,
+                "confirmation_required": confirmation_required,
+                "confirmation_reason": confirmation_reason,
             },
             sources=sources,
         )
@@ -697,6 +747,7 @@ class EventEmitter:
         output_content_count: int | None = None,
         input_has_structured_content: bool | None = None,
         output_has_structured_content: bool | None = None,
+        data_policy: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -718,6 +769,7 @@ class EventEmitter:
                 "output_content_count": output_content_count,
                 "input_has_structured_content": input_has_structured_content,
                 "output_has_structured_content": output_has_structured_content,
+                "data_policy": data_policy,
             },
             sources=sources,
         )

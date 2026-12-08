@@ -140,7 +140,12 @@
             "description": "MCP connection operation started",
             "parameters": {
                 "server_id": "str | None",
-                "call_id": "str | None"
+                "call_id": "str | None",
+                "server_origin": "str | None",
+                "server_url": "str | None",
+                "transport": "str",
+                "sdk_mode": "str",
+                "timeout_seconds": "float"
             },
             "keyword_only": true
         },
@@ -154,7 +159,15 @@
                 "attempts": "int",
                 "duration_ms": "int",
                 "server_id": "str | None",
-                "call_id": "str | None"
+                "call_id": "str | None",
+                "server_origin": "str | None",
+                "server_url": "str | None",
+                "transport": "str",
+                "sdk_mode": "str",
+                "timeout_seconds": "float",
+                "protocol_version": "str | None",
+                "server_name": "str | None",
+                "server_version": "str | None"
             },
             "keyword_only": true
         },
@@ -164,7 +177,12 @@
             "parameters": {
                 "server_id": "str",
                 "call_id": "str | None",
-                "max_tools": "int"
+                "max_tools": "int",
+                "server_origin": "str | None",
+                "server_url": "str | None",
+                "transport": "str",
+                "include": "list[str] | None",
+                "exclude": "list[str]"
             },
             "keyword_only": true
         },
@@ -182,7 +200,8 @@
                 "max_tools": "int",
                 "missing_includes": "list[str]",
                 "termination": "str",
-                "duration_ms": "int"
+                "duration_ms": "int",
+                "selected_tools": "list[dict] | None"
             },
             "keyword_only": true
         },
@@ -238,7 +257,9 @@
                 "server_id": "str | None",
                 "tool_name": "str | None",
                 "arguments": "dict | None",
-                "execution_mode": "Literal[\"sync\"]"
+                "execution_mode": "Literal[\"sync\"]",
+                "policy": "str | None",
+                "data_policy": "str | None"
             },
             "keyword_only": true
         },
@@ -263,7 +284,11 @@
                 "field_path": "list[str | int] | None",
                 "cleanup_reason": "str | None",
                 "client_duration_ms": "int | None",
-                "execution_mode": "Literal[\"sync\"]"
+                "execution_mode": "Literal[\"sync\"]",
+                "policy": "str | None",
+                "data_policy": "str | None",
+                "confirmation_required": "bool | None",
+                "confirmation_reason": "str | None"
             },
             "keyword_only": true
         },
@@ -342,7 +367,8 @@
                 "input_content_count": "int | None",
                 "output_content_count": "int | None",
                 "input_has_structured_content": "bool | None",
-                "output_has_structured_content": "bool | None"
+                "output_has_structured_content": "bool | None",
+                "data_policy": "str | None"
             },
             "keyword_only": true
         }

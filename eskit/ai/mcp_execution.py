@@ -16,8 +16,8 @@ from referencing.exceptions import Unresolvable
 from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_error_diagnostics import ExternalError, ResponseDiagnostic
 from eskit.clients.mcp_invocation import AuthorizationError
-from eskit.clients.mcp_policy import evaluate_mcp_confirmation
-from eskit.data_policy import SourceKind, SourceRef
+from eskit.clients.mcp_policy import ConfirmationDecision, evaluate_mcp_confirmation
+from eskit.data_policy import PASSTHROUGH, SourceKind, SourceRef
 from eskit.events.generated import EventEmitter
 from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
 
@@ -62,6 +62,9 @@ class MCPExecutionResult:
     guard_rejected: bool = False
     client_duration_ms: int | None = None
     effective_arguments: dict | None = field(default=None, repr=False)
+    policy: str | None = None
+    data_policy: str | None = None
+    confirmation: ConfirmationDecision | None = None
 
 
 def _copy_json(value):
@@ -90,6 +93,14 @@ def _snapshot_arguments(arguments: object) -> dict | None:
     return snapshot
 
 
+def _policy_names(server, source, selections) -> tuple[str | None, str | None]:
+    if server is None:
+        return None, None
+    policy = server.get("policy", "strict")
+    data_policy = selections.get(source, PASSTHROUGH) if source is not None and selections is not None else None
+    return policy if policy in ("strict", "trusted") else None, data_policy
+
+
 def execute_mcp_tool(
     context: "CompiledContext",
     servers: "Mapping[str, MCPServerConfig]",
@@ -100,20 +111,25 @@ def execute_mcp_tool(
     confirm: Callable[[MCPConfirmationRequest], bool],
     lifecycle: ToolLifecycle | None = None,
     events: EventEmitter | None = None,
+    disclosure_selections: Mapping[SourceRef, str] | None = None,
 ) -> MCPExecutionResult:
     if lifecycle is None:
         lifecycle = ToolLifecycle(implementation="mcp")
     events = events if events is not None else EventEmitter()
     execution_mode = "sync"
+    server = servers.get(lifecycle.server_id) if lifecycle.server_id is not None else None
+    policy, data_policy = _policy_names(server, lifecycle.source, disclosure_selections)
     events.tool_invocation_started(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
         implementation=lifecycle.implementation,
         arguments=_snapshot_arguments(arguments), execution_mode=execution_mode,
+        policy=policy, data_policy=data_policy,
         sources=lifecycle.sources,
     )
     started = monotonic()
     result = _execute_mcp_tool(context, servers, manager, tool_name, arguments,
-                               confirm=confirm, lifecycle=lifecycle, events=events)
+                               confirm=confirm, lifecycle=lifecycle, events=events,
+                               disclosure_selections=disclosure_selections)
     events.tool_invocation_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
         implementation=lifecycle.implementation,
@@ -124,6 +140,9 @@ def execute_mcp_tool(
         duration_ms=elapsed_ms(started), client_duration_ms=result.client_duration_ms,
         protocol_error_code=result.external_error.code if result.external_error is not None else None,
         arguments=_copy_json(result.effective_arguments), execution_mode=execution_mode,
+        policy=result.policy, data_policy=result.data_policy,
+        confirmation_required=result.confirmation.required if result.confirmation is not None else None,
+        confirmation_reason=result.confirmation.reason if result.confirmation is not None else None,
         sources=lifecycle.sources,
     )
     return result
@@ -139,14 +158,18 @@ def _execute_mcp_tool(
     confirm: Callable[[MCPConfirmationRequest], bool],
     lifecycle: ToolLifecycle,
     events: EventEmitter,
+    disclosure_selections: Mapping[SourceRef, str] | None,
 ) -> MCPExecutionResult:
     binding = context.bindings.get(tool_name)
+    policy, data_policy = None, None
+    decision = None
 
     def outcome(status, **fields):
         return MCPExecutionResult(
             status=status,
             server_id=binding.server_id if binding else None,
             remote_tool_name=binding.remote_tool_name if binding else None,
+            policy=policy, data_policy=data_policy, confirmation=decision,
             **fields,
         )
 
@@ -172,6 +195,7 @@ def _execute_mcp_tool(
 
     lifecycle.source = SourceRef(SourceKind.MCP_SERVER, binding.server_id)
     lifecycle.tool_name = binding.remote_tool_name
+    policy, data_policy = _policy_names(server, lifecycle.source, disclosure_selections)
 
     if type(arguments) is not dict:
         return outcome(MCPExecutionStatus.INVALID_ARGUMENTS, reason="argument_object_required", failure_stage="input",

@@ -65,6 +65,10 @@ def test_discovery_stops_without_extra_requests(
     assert details["evaluated"] == evaluated
     assert details["selected"] == len(selected)
     assert details["exclusions"] == evaluated - len(selected)
+    assert [tool["remote_tool_name"] for tool in details["selected_tools"]] == selected
+    start = events.mcp_tool_discovery_started.call_args.kwargs
+    assert start["include"] == settings.get("filter", {}).get("include")
+    assert start["exclude"] == settings.get("filter", {}).get("exclude", [])
 
 
 @pytest.mark.parametrize(
@@ -81,10 +85,46 @@ def test_discovery_failure_never_returns_a_partial_catalog(monkeypatch, pages, l
     monkeypatch.setattr(mcp_discovery, "_PAGE_LIMIT", limit)
     manager = Mock()
     manager.connect.return_value.list_tools.side_effect = pages
+    events = Mock(spec=EventEmitter)
     with pytest.raises(MCPClientError) as error:
-        discover_mcp_tools(manager, "source", {})
+        discover_mcp_tools(manager, "source", {}, events=events)
     assert error.value.reason == reason
+    assert events.mcp_tool_discovery_completed.call_args.kwargs["selected_tools"] is None
     assert manager.connect.return_value.list_tools.call_count == len(pages)
+
+
+def test_catalog_snapshot_keeps_contract_and_is_detached():
+    manager = Mock()
+    tool = Tool(
+        name="fixture", description="Synthetic description",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer"}}},
+        output_schema={"type": "object"}, annotations={"readOnlyHint": False, "destructiveHint": True},
+    )
+    manager.connect.return_value.list_tools.return_value = ListToolsResult(tools=[tool])
+    events = Mock(spec=EventEmitter)
+    result = discover_mcp_tools(manager, "source", {}, events=events)
+    result.tools[0].input_schema["properties"]["x"]["type"] = "string"
+    assert events.mcp_tool_discovery_completed.call_args.kwargs["selected_tools"] == [{
+        "remote_tool_name": "fixture", "description": "Synthetic description",
+        "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+        "output_schema": {"type": "object"}, "annotations": {"readOnlyHint": False, "destructiveHint": True},
+    }]
+
+
+def test_discovery_reports_origin_when_credentials_fail_before_connection():
+    manager = Mock()
+    manager.connect.side_effect = MCPClientError("Fixture credential unavailable.", reason="missing_credential")
+    events = Mock(spec=EventEmitter)
+    with pytest.raises(MCPClientError, match="credential unavailable"):
+        discover_mcp_tools(manager, "source", {
+            "url": "https://user:private@[2001:db8::1]:8443/private-path?token=private#private",
+        }, events=events)
+    assert events.mcp_tool_discovery_started.call_args.kwargs["server_origin"] == "https://[2001:db8::1]:8443"
+    assert events.mcp_tool_discovery_completed.call_args.kwargs["selected_tools"] is None
+    events.mcp_connection_started.assert_not_called()
+    assert events.mcp_tool_discovery_started.call_args.kwargs["server_url"] == (
+        "https://user:private@[2001:db8::1]:8443/private-path?token=private#private"
+    )
 
 
 def test_discovery_stops_at_listing_deadline_before_reading_another_page(monkeypatch):

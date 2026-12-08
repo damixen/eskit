@@ -80,9 +80,10 @@ def test_mcp_event_names_keep_their_existing_trace_ids(tmp_path):
     emitter.context_activation_started(details)
     emitter.context_activation_completed(details)
     emitter.context_activation_blocked(details)
-    emitter.mcp_connection_started()
-    emitter.mcp_connection_completed(attempts=1, outcome="connected", is_connected=True, duration_ms=5)
-    emitter.mcp_tool_discovery_started(server_id="fixture", max_tools=12)
+    emitter.mcp_connection_started(transport="streamable_http", sdk_mode="auto", timeout_seconds=30.0)
+    emitter.mcp_connection_completed(attempts=1, outcome="connected", is_connected=True, duration_ms=5,
+                                     transport="streamable_http", sdk_mode="auto", timeout_seconds=30.0)
+    emitter.mcp_tool_discovery_started(server_id="fixture", max_tools=12, transport="streamable_http", exclude=[])
     emitter.mcp_tool_discovery_completed(
         server_id="fixture", pages=1, received=2, evaluated=2, selected=1, exclusions=1, max_tools=12,
         missing_includes=["missing"], termination="catalog_exhausted", duration_ms=6,
@@ -98,13 +99,17 @@ def test_mcp_event_names_keep_their_existing_trace_ids(tmp_path):
     ), start=1014))
     assert all(record["data"] == {"details": details} for record in records[:3])
     assert [record["data"] for record in records[3:]] == [
-        {"server_id": None, "call_id": None},
+        {"server_id": None, "call_id": None, "server_origin": None, "server_url": None,
+         "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0},
         {"attempts": 1, "outcome": "connected", "reason": None, "is_connected": True,
-         "duration_ms": 5, "server_id": None, "call_id": None},
-        {"server_id": "fixture", "call_id": None, "max_tools": 12},
+         "duration_ms": 5, "server_id": None, "call_id": None, "server_origin": None, "server_url": None,
+         "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0,
+         "protocol_version": None, "server_name": None, "server_version": None},
+        {"server_id": "fixture", "call_id": None, "max_tools": 12, "server_origin": None, "server_url": None,
+         "transport": "streamable_http", "include": None, "exclude": []},
         {"server_id": "fixture", "call_id": None, "pages": 1, "received": 2, "evaluated": 2,
          "selected": 1, "exclusions": 1, "max_tools": 12, "missing_includes": ["missing"],
-         "termination": "catalog_exhausted", "duration_ms": 6},
+         "termination": "catalog_exhausted", "duration_ms": 6, "selected_tools": None},
         {"outcome": "interrupted"},
         {"outcome": "closed", "clients": 1, "call_id": None},
     ]

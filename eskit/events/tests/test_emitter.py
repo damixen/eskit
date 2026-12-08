@@ -42,7 +42,8 @@ def test_emitter_without_bus_skips_event_creation(monkeypatch):
     monkeypatch.setattr("eskit.events.generated.Event.create", unexpected)
     emitter = EventEmitter()
     emitter.tool_call_started(call_id="fixture", implementation="mcp")
-    emitter.mcp_connection_completed(attempts=1, outcome="connected", is_connected=True, duration_ms=0)
+    emitter.mcp_connection_completed(attempts=1, outcome="connected", is_connected=True, duration_ms=0,
+                                     transport="streamable_http", sdk_mode="auto", timeout_seconds=30.0)
     emitter.tool_result("fixture", {"status": "success"})
 
 
@@ -56,7 +57,7 @@ def test_ai_emission_still_propagates_listener_errors():
     with pytest.raises(OSError, match="fixture listener failure"):
         emitter.tool_result("fixture", {"status": "success"})
     with pytest.raises(OSError, match="fixture listener failure"):
-        emitter.mcp_connection_started()
+        emitter.mcp_connection_started(transport="streamable_http", sdk_mode="auto", timeout_seconds=30.0)
 
     isolated = EventEmitter(bus, isolate_listener_errors=True)
-    isolated.mcp_connection_started()
+    isolated.mcp_connection_started(transport="streamable_http", sdk_mode="auto", timeout_seconds=30.0)

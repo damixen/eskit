@@ -151,8 +151,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         assert f"(reason: {reason})" in output
     activation = next(event for event in events if event["type"] == "ai.context_activation_completed")
     assert activation["data"]["details"]["reason"] == reason
+    discovery = next(event for event in events if event["type"] == "mcp.tool_discovery_started")
+    assert discovery["data"]["server_url"] == "https://example.invalid/private-endpoint"
     for sensitive in (
-        "fixture-secret-token", "private-endpoint", "private-response-body",
+        "fixture-secret-token", "private-response-body",
         "raw-transport-message", "raw-transport-details", "Authorization",
     ):
         assert sensitive not in output + trace

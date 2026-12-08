@@ -36,7 +36,8 @@ def policy(source_id, *handlers, destination=DisclosureDestination.CLI_RESULT):
 def disclose(source, setup, *handlers):
     context, servers, _ = setup
     registry, selections = policy("server", *handlers)
-    return disclose_mcp_result(source, context, servers, TOOL, registry=registry, selections=selections)
+    result, metadata, _ = disclose_mcp_result(source, context, servers, TOOL, registry=registry, selections=selections)
+    return result, metadata
 
 
 def modified(data, **changes):
@@ -131,12 +132,13 @@ def test_policy_failures_hide_input_and_unsafe_pass_diagnostics(mode, reason):
     if mode == "unknown":
         selections[SourceRef(SourceKind.MCP_SERVER, "server")] = CANARY
     context, servers, _ = setup
-    result, metadata = disclose_mcp_result(source, context, servers, TOOL, registry=registry, selections=selections)
+    result, metadata, policy_name = disclose_mcp_result(source, context, servers, TOOL, registry=registry, selections=selections)
     assert result.reason == reason and result.status is (
         ProcessingStatus.BLOCKED if mode == "blocked" else ProcessingStatus.FAILED
     )
     assert (result.data, result.modified, result.records, metadata) == (None, False, (), None)
     assert CANARY not in repr(result)
+    assert policy_name == (None if mode in {"unknown", "destination"} else "fixture")
     assert handler.call_count == (0 if mode in {"unknown", "destination"} else 1)
 
 

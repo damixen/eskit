@@ -2,11 +2,12 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 from time import monotonic
 
 from mcp.types import Tool
 
-from eskit.clients.mcp_client import MCPClientError
+from eskit.clients.mcp_client import MCPClientError, MCP_TRANSPORT, mcp_server_origin
 from eskit.clients.mcp_client_manager import MCPClientManager
 from eskit.clients.mcp_invocation import CatalogToken
 from eskit.config.types import MCPServerConfig
@@ -23,6 +24,28 @@ class MCPDiscoveryResult:
     tools: tuple[Tool, ...]
     missing_includes: tuple[str, ...]
     registration: CatalogToken
+
+
+def _snapshot_selected_tools(tools: tuple[Tool, ...]) -> list[dict] | None:
+    try:
+        catalog = [
+            {
+                "remote_tool_name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+                "output_schema": tool.output_schema,
+                "annotations": (
+                    tool.annotations.model_dump(
+                        by_alias=True, exclude_none=True,
+                        include={"title", "read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint"},
+                    ) if tool.annotations is not None else None
+                ),
+            }
+            for tool in tools
+        ]
+        return json.loads(json.dumps(catalog, allow_nan=False))
+    except Exception:
+        return None
 
 
 def discover_mcp_tools(
@@ -42,11 +65,16 @@ def discover_mcp_tools(
     pages = received = evaluated = exclusions = 0
     missing: tuple[str, ...] = ()
     termination = "interrupted"
+    result = None
     started = monotonic()
     events = events if events is not None else EventEmitter()
     sources = (SourceRef(SourceKind.MCP_SERVER, server_id),)
     events.mcp_tool_discovery_started(
         server_id=server_id, max_tools=max_tools, call_id=call_id, sources=sources,
+        server_origin=mcp_server_origin(server.get("url", "")), server_url=server.get("url"),
+        transport=server.get("transport", MCP_TRANSPORT),
+        include=list(tool_filter["include"]) if "include" in tool_filter else None,
+        exclude=list(tool_filter.get("exclude", ())),
     )
     try:
         client = manager.connect(server_id)
@@ -103,7 +131,8 @@ def discover_mcp_tools(
         registration = client.catalog_token
         if client.catalog_notifications != notifications:
             raise MCPClientError("MCP catalog changed during discovery.", reason="stale_registration")
-        return MCPDiscoveryResult(tuple(tools.values()), missing, registration)
+        result = MCPDiscoveryResult(tuple(tools.values()), missing, registration)
+        return result
     except MCPClientError as error:
         termination = error.reason
         raise
@@ -115,6 +144,7 @@ def discover_mcp_tools(
             server_id=server_id, call_id=call_id, pages=pages, received=received, evaluated=evaluated,
             selected=len(tools), exclusions=exclusions, max_tools=max_tools, missing_includes=list(missing),
             termination=termination, duration_ms=int((monotonic() - started) * 1000), sources=sources,
+            selected_tools=_snapshot_selected_tools(result.tools) if result is not None else None,
         )
         if missing and warn_missing_includes is not None:
             warn_missing_includes(server_id, list(missing))

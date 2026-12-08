@@ -6,6 +6,7 @@ import json
 import socket
 import ssl
 from time import monotonic, sleep
+from urllib.parse import urlsplit
 from contextlib import ExitStack, asynccontextmanager
 
 import httpx2
@@ -21,9 +22,27 @@ from eskit.error import ESKitError
 from eskit.events.generated import EventEmitter
 
 
+MCP_TRANSPORT = "streamable_http"
+_SDK_MODE = "auto"
 _RETRYABLE = {"connect_timeout", "connection_unavailable", "service_unavailable"}
 _CLEANUP_SECONDS = 5.0
 _TRANSIENT_ERRNOS = {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.ENETUNREACH}
+
+
+def mcp_server_origin(url: str) -> str | None:
+    if type(url) is not str or any(char.isspace() or ord(char) < 32 for char in url):
+        return None
+    try:
+        endpoint = urlsplit(url)
+        host, port = endpoint.hostname, endpoint.port
+    except ValueError:
+        return None
+    if endpoint.scheme not in {"http", "https"} or not host or port == 0 or any(char in host for char in "\\%"):
+        return None
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    return f"{endpoint.scheme}://{authority}"
 
 
 class MCPClientError(ESKitError):
@@ -127,7 +146,7 @@ class MCPClient:
                 transport = streamable_http_client(self._url, http_client=http_client)
                 async with Client(
                     transport,
-                    mode="auto",
+                    mode=_SDK_MODE,
                     read_timeout_seconds=self._timeout,
                     cache=None,
                     message_handler=self._guard.message,
@@ -145,7 +164,14 @@ class MCPClient:
     def connect(self, *, events: EventEmitter | None = None, call_id: str | None = None):
         events = events if events is not None else EventEmitter()
         sources = (SourceRef(SourceKind.MCP_SERVER, self._server_id),) if self._server_id is not None else ()
-        events.mcp_connection_started(server_id=self._server_id, call_id=call_id, sources=sources)
+        settings = {
+            "server_origin": mcp_server_origin(self._url),
+            "server_url": self._url,
+            "transport": MCP_TRANSPORT,
+            "sdk_mode": _SDK_MODE,
+            "timeout_seconds": self._timeout,
+        }
+        events.mcp_connection_started(server_id=self._server_id, call_id=call_id, sources=sources, **settings)
         started = monotonic()
         attempts = 0
         outcome = "interrupted"
@@ -178,10 +204,14 @@ class MCPClient:
                 sleep(delay_ms / 1000)
         finally:
             if outcome is not None:
+                duration_ms = int((monotonic() - started) * 1000)
+                server_info = getattr(self._client, "server_info", None)
                 events.mcp_connection_completed(
                     outcome=outcome, reason=reason, is_connected=self.is_connected, attempts=attempts,
-                    duration_ms=int((monotonic() - started) * 1000),
-                    server_id=self._server_id, call_id=call_id, sources=sources,
+                    duration_ms=duration_ms,
+                    protocol_version=getattr(self._client, "protocol_version", None),
+                    server_name=getattr(server_info, "name", None), server_version=getattr(server_info, "version", None),
+                    server_id=self._server_id, call_id=call_id, sources=sources, **settings,
                 )
 
     def _connect_once(self):

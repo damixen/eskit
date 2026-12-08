@@ -80,7 +80,7 @@ def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_
     received = []
     bus.subscribe(received.append)
     values = {
-        "str": "fixture", "int": 1, "bool": False, "list[str]": ["fixture"],
+        "str": "fixture", "int": 1, "float": 1.0, "bool": False, "list[str]": ["fixture"],
         'Literal["mcp"]': "mcp", 'Literal["sync"]': "sync",
         'Literal["post_invocation", "pre_disclosure"]': "post_invocation",
         "list[dict[str, str]]": [{"operation": "redact", "reason": "privacy"}],
@@ -179,12 +179,17 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
     assert details[names.index("tool.invocation_started")]["execution_mode"] == completed["execution_mode"] == "sync"
     assert completed["invocation_attempts"] == completed["permitted_requests"] == 1
     assert completed["status"] == "success"
+    started = details[names.index("tool.invocation_started")]
+    assert started["policy"] == completed["policy"] == "strict"
+    assert started["data_policy"] == completed["data_policy"] == "passthrough"
+    assert completed["confirmation_required"] is False and completed["confirmation_reason"] == "pre_confirmed"
     assert completed["failure_stage"] is None
     assert completed["duration_ms"] >= completed["client_duration_ms"] >= 0
     stages = [event for event, name in zip(rows, names) if name == "tool.processing_completed"]
     assert [(event.data["stage"], event.data["destination"]) for event in stages] == [
         ("post_invocation", None), ("pre_disclosure", "cli_result"),
     ]
+    assert [stage.data["data_policy"] for stage in stages] == [None, "passthrough"]
     for stage in stages:
         assert stage.sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
         assert stage.data["status"] == "accepted" and stage.data["reason"] is None
@@ -219,6 +224,7 @@ def test_confirmation_emits_disposition_once(tmp_path, monkeypatch, capsys, answ
     assert all(fields["implementation"] == "mcp" for _, fields in stages)
     assert started["reason"] == decision["reason"] == "strict_default"
     assert decision["outcome"] == disposition
+    assert invocation["confirmation_required"] is True and invocation["confirmation_reason"] == "strict_default"
     assert len(wire.calls) == (disposition == "approved")
     if disposition == "denied":
         assert invocation["status"] == "canceled"
@@ -305,10 +311,12 @@ def test_processing_metrics_records_and_trace_policy(monkeypatch):
     disclosure = EventDisclosure(registry=policies, selections={source: "trace_fixture"})
     registry = EventRegistry()
     bus = EventBus()
-    processing, views = [], []
+    processing, views, invocation = [], [], []
 
     def receive(event):
         name = registry.get_type(event.type_id)
+        if name.startswith("tool.invocation_"):
+            invocation.append(event.data)
         if name == "tool.processing_completed":
             processing.append(event)
             views.append(disclosure.disclose(event, name, DisclosureDestination.TRACE))
@@ -326,6 +334,10 @@ def test_processing_metrics_records_and_trace_policy(monkeypatch):
         disclosure_registry=policies, disclosure_selections={source: "result_fixture"}, events=EventEmitter(bus),
     )
     source_event, disclosed_event = processing
+    started, completed = invocation
+    assert started["policy"] is started["data_policy"] is None
+    assert completed["policy"] == "strict" and completed["data_policy"] == "result_fixture"
+    assert completed["confirmation_required"] is True and completed["confirmation_reason"] == "strict_default"
     assert len(views) == 2 and all(view.modified and view.data["output_content_count"] is None for view in views)
     assert source_event.sources == disclosed_event.sources == (source,)
     first, second = source_event.data, disclosed_event.data
@@ -333,6 +345,7 @@ def test_processing_metrics_records_and_trace_policy(monkeypatch):
     assert first["modified"] and first["transformation_records"] == []
     assert first["input_content_count"] == 1 and first["output_content_count"] == 0
     assert first["input_has_structured_content"] and first["output_has_structured_content"]
+    assert first["data_policy"] is None and second["data_policy"] == "result_fixture"
     assert second["modified"] and second["transformation_records"] == [{"operation": "omit", "reason": "privacy"}]
     assert second["input_content_count"] == second["output_content_count"] == 0
     assert second["input_has_structured_content"] and second["output_has_structured_content"] is False

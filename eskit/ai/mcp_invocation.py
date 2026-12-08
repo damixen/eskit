@@ -40,7 +40,10 @@ def execute_and_process_mcp_tool(
         lifecycle = ToolLifecycle(implementation="mcp")
     if events is None:
         events = EventEmitter()
-    execution = execute_mcp_tool(context, servers, manager, tool_name, arguments, confirm=confirm, lifecycle=lifecycle, events=events)
+    execution = execute_mcp_tool(
+        context, servers, manager, tool_name, arguments, confirm=confirm, lifecycle=lifecycle, events=events,
+        disclosure_selections=disclosure_selections,
+    )
     if not can_process_mcp_result(execution):
         return ProcessedMCPInvocation(replace(execution, raw_result=None), None)
 
@@ -52,13 +55,14 @@ def execute_and_process_mcp_tool(
         input_count: int | None,
         input_structured: bool | None,
         schema_preserved: bool | None = None,
+        data_policy: str | None = None,
     ) -> None:
         output = result.data if result.status is ProcessingStatus.ACCEPTED else None
         events.tool_processing_completed(
             call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
             implementation=lifecycle.implementation,
             stage=stage, destination=destination, status=result.status.value, reason=result.reason,
-            duration_ms=duration_ms, modified=result.modified, schema_preserved=schema_preserved,
+            duration_ms=duration_ms, modified=result.modified, schema_preserved=schema_preserved, data_policy=data_policy,
             transformation_records=[
                 {"operation": record.operation.value, "reason": record.reason.value}
                 for record in result.records
@@ -93,7 +97,7 @@ def execute_and_process_mcp_tool(
         stage="pre_disclosure", destination=destination, sources=lifecycle.sources,
     )
     started = monotonic()
-    disclosure, transformation = disclose_mcp_result(
+    disclosure, transformation, data_policy = disclose_mcp_result(
         source, context, servers, tool_name,
         registry=disclosure_registry, selections=disclosure_selections,
     )
@@ -101,5 +105,6 @@ def execute_and_process_mcp_tool(
         "pre_disclosure", destination, disclosure, elapsed_ms(started),
         len(source.content), source.structured_content is not None,
         transformation.schema_preserved if transformation is not None else None,
+        data_policy=data_policy,
     )
     return ProcessedMCPInvocation(execution, disclosure, transformation)

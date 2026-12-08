@@ -72,8 +72,9 @@ def disclose_mcp_result(
     *,
     registry: PolicyRegistry[ExternalToolResult] | None = None,
     selections: Mapping[SourceRef, str] | None = None,
-) -> tuple[ExternalProcessingResult, TransformationMetadata | None]:
-    """Return the sole result eligible for rendering and its disclosure metadata."""
+) -> tuple[ExternalProcessingResult, TransformationMetadata | None, str | None]:
+    """Return the renderable result, transformation metadata, and resolved policy name."""
+    policy_name = None
     try:
         binding = context.bindings[registered_tool_name]
         definition = context.mcp_definition(registered_tool_name)
@@ -83,6 +84,7 @@ def disclose_mcp_result(
         policy = (registry if registry is not None else PolicyRegistry()).resolve(
             disclosure_context, selections if selections is not None else {},
         )
+        policy_name = policy.name
         # Source processing already validated the normalized DTO. Take the
         # authoritative error flag before any pass receives a copy of it.
         is_error = source.is_error
@@ -90,11 +92,11 @@ def disclose_mcp_result(
         if disclosed.status is ProcessingStatus.BLOCKED:
             return ProcessingResult(
                 ProcessingStatus.BLOCKED, "disclosure_blocked", "Data policy blocked disclosure of the MCP result.",
-            ), None
+            ), None, policy_name
         if disclosed.status is ProcessingStatus.FAILED:
             return ProcessingResult(
                 ProcessingStatus.FAILED, "disclosure_failed", "MCP result disclosure processing failed.",
-            ), None
+            ), None, policy_name
 
         result = disclosed.data
         _validate_disclosed_result(result, binding.server_id, definition.name, is_error)
@@ -106,17 +108,17 @@ def disclose_mcp_result(
         if _serialized_size(envelope) > server.get("max_result_bytes", DEFAULT_MAX_RESULT_BYTES):
             return ProcessingResult(
                 ProcessingStatus.BLOCKED, "disclosure_size_exceeded", "MCP disclosure exceeds the result size limit.",
-            ), None
-        return disclosed, metadata
+            ), None, policy_name
+        return disclosed, metadata, policy_name
     except PolicyResolutionError as error:
         return ProcessingResult(
             ProcessingStatus.FAILED, f"disclosure_{error.reason.value}", "MCP result data policy could not be resolved.",
-        ), None
+        ), None, policy_name
     except (_InvalidContent, UnicodeError, RecursionError):
         return ProcessingResult(
             ProcessingStatus.BLOCKED, "invalid_disclosed_result", "MCP disclosure result is invalid.",
-        ), None
+        ), None, policy_name
     except Exception:
         return ProcessingResult(
             ProcessingStatus.FAILED, "disclosure_failed", "MCP result disclosure processing failed.",
-        ), None
+        ), None, policy_name

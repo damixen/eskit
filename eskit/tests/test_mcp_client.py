@@ -54,6 +54,7 @@ def sdk(monkeypatch):
             assert callable(kwargs.pop("message_handler"))
             assert kwargs == {"mode": "auto", "read_timeout_seconds": 30.0, "cache": None}
             self.protocol_version = "2025-11-25"
+            self.server_info = SimpleNamespace(name="fixture server", version="1.2.3")
             self.session = self
 
         async def __aenter__(self):
@@ -200,11 +201,14 @@ def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog)
         from eskit.data_policy import SourceKind, SourceRef
 
         identity = {"server_id": "b", "call_id": None, "sources": (SourceRef(SourceKind.MCP_SERVER, "b"),)}
-        events.mcp_connection_started.assert_called_once_with(**identity)
+        settings = {"server_origin": "https://b.example", "server_url": "https://b.example", "transport": "streamable_http",
+                    "sdk_mode": "auto", "timeout_seconds": 30.0}
+        events.mcp_connection_started.assert_called_once_with(**identity, **settings)
         completed = dict(events.mcp_connection_completed.call_args.kwargs)
         assert completed.pop("duration_ms") >= 0
-        assert completed == {**identity, "attempts": 0, "outcome": "already_connected",
-                             "reason": None, "is_connected": True}
+        assert completed == {**identity, **settings, "attempts": 0, "outcome": "already_connected",
+                             "reason": None, "is_connected": True, "protocol_version": "2025-11-25",
+                             "server_name": "fixture server", "server_version": "1.2.3"}
         manager.disconnect("a")
         manager.disconnect("a")
         assert b.list_tools() is TOOLS
@@ -342,18 +346,20 @@ def test_transient_connect_timeout_retries_after_cleanup(sdk, monkeypatch):
         events.mcp_connection_retry.assert_called_once_with(
             failed_attempt=1, reason="connect_timeout", delay_ms=1000, server_id=None, call_id=None, sources=(),
         )
+        settings = {"server_origin": url, "server_url": url, "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0}
+        negotiated = {"protocol_version": "2025-11-25", "server_name": "fixture server", "server_version": "1.2.3"}
         events.mcp_connection_completed.assert_called_once_with(
             attempts=2, outcome="connected", reason=None, is_connected=True, duration_ms=1000,
-            server_id=None, call_id=None, sources=(),
+            server_id=None, call_id=None, sources=(), **settings, **negotiated,
         )
         events.reset_mock()
         before = list(sdk.events)
         assert client.connect(events=events, call_id="reuse") is client
         assert sdk.events == before
-        events.mcp_connection_started.assert_called_once_with(server_id=None, call_id="reuse", sources=())
+        events.mcp_connection_started.assert_called_once_with(server_id=None, call_id="reuse", sources=(), **settings)
         events.mcp_connection_completed.assert_called_once_with(
             attempts=0, outcome="already_connected", reason=None, is_connected=True, duration_ms=0,
-            server_id=None, call_id="reuse", sources=(),
+            server_id=None, call_id="reuse", sources=(), **settings, **negotiated,
         )
     finally:
         client.close()
@@ -416,6 +422,7 @@ def test_real_sdk_classifies_http_handshake_failures(monkeypatch, status, expect
     assert (completed["outcome"], completed["reason"], completed["attempts"], completed["is_connected"]) == (
         "failed", reason, expected_attempts, False,
     )
+    assert completed["protocol_version"] is completed["server_name"] is completed["server_version"] is None
     assert events.mcp_connection_retry.call_count == expected_attempts - 1
 
 
@@ -463,9 +470,7 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
 
     trace = (tmp_path / "trace.jsonl").read_text()
     assert SECRET not in trace
-    assert "https://a.example" not in trace
     assert "Authorization" not in trace
-    assert "remote_tool_name" not in trace
     events = [json.loads(line) for line in trace.splitlines()]
     types = [event["type"] for event in events]
     assert not set(types) & {
@@ -486,8 +491,13 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
     assert "mcp.cleanup_completed" in types
     assert types.count("mcp.connection_completed") == 1
     assert types.count("mcp.tool_discovery_completed") == 1
+    connection = next(event["data"] for event in events if event["type"] == "mcp.connection_completed")
+    assert connection["server_origin"] == "https://a.example"
+    assert connection["protocol_version"] == "2025-11-25"
+    catalog = next(event["data"]["selected_tools"] for event in events if event["type"] == "mcp.tool_discovery_completed")
 
     if mode == "failure":
+        assert catalog is None
         agent.assert_not_called()
         assert "ai.run_started" not in types
         assert not (tmp_path / "ir.json").exists()
@@ -495,6 +505,7 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
         assert "ai.error" in types
         return
 
+    assert [tool["remote_tool_name"] for tool in catalog] == ["echo"]
     assert "did not return requested tools: ['missing-tool']" in caplog.text
     exported = json.loads((tmp_path / "tools.json").read_text())
     assert [tool["name"] for tool in exported] == [
