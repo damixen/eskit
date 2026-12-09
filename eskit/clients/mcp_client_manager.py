@@ -8,6 +8,7 @@ import re
 from anyio.from_thread import start_blocking_portal
 
 from eskit.clients.mcp_client import MCPClient, MCPClientError
+from eskit.clients.mcp_protocol import ProtocolBudget
 from eskit.config.types import MCPServerConfig
 from eskit.events.generated import EventEmitter
 
@@ -24,11 +25,13 @@ class MCPClientManager:
 
     def __init__(
         self, servers: Mapping[str, MCPServerConfig], *, events: EventEmitter | None = None, call_id: str | None = None,
-        collect_logs: bool = False, log_level: str | None = None,
+        collect_logs: bool = False, log_level: str | None = None, trace_protocol: bool = False,
     ):
         self._events = events if events is not None else EventEmitter()
         self._call_id = call_id
-        self._log_options = {"collect_logs": True, "log_level": log_level} if collect_logs or log_level else {}
+        self._observation_options = {"collect_logs": True, "log_level": log_level} if collect_logs or log_level else {}
+        if trace_protocol:
+            self._observation_options["protocol_budget"] = ProtocolBudget()
         self._servers = servers
         self._clients: dict[str, MCPClient] = {}
         self._portal = None
@@ -76,7 +79,7 @@ class MCPClientManager:
                     reason="runtime_start_failed",
                 ) from None
 
-        client = MCPClient(server["url"], headers=headers, portal=self._portal, server_id=server_id, **self._log_options)
+        client = MCPClient(server["url"], headers=headers, portal=self._portal, server_id=server_id, **self._observation_options)
         try:
             client.connect(events=self._events, call_id=self._call_id)
         except MCPClientError as failure:

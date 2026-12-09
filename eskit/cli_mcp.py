@@ -23,6 +23,10 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
     trace_options = ArgumentParser(add_help=False)
     trace_options.add_argument("--trace", action="store_true", help="Write a JSONL trace of instrumented operations.")
     trace_options.add_argument("--trace-path", help="Trace file path when --trace is enabled.")
+    trace_options.add_argument(
+        "--trace-protocol", action="store_true",
+        help="Include observed MCP messages, including log notifications, in the trace.",
+    )
     for command, help_text in (
         ("list", "List servers from local configuration."),
         ("status", "Check connectivity and protocol negotiation."),
@@ -34,7 +38,7 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             command, help=help_text, description=help_text,
             parents=[] if command == "list" else [trace_options],
         )
-        parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False)
+        parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False, trace_protocol=False)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
         parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
         if command == "list":
@@ -227,6 +231,8 @@ def _prepare(args, policy_registry):
     from eskit.error import ConfigError
     from eskit.utils.config import data_policy_selections, load_config, parse_mcp_servers
 
+    if args.trace_protocol and not args.trace:
+        return None, _failure("trace_required_for_protocol", "--trace-protocol requires --trace.")
     if args.trace_logs and not args.trace:
         return None, _failure("trace_required_for_logs", "--trace-logs requires --trace.")
 
@@ -270,6 +276,7 @@ def _run(args, submitted, registry, servers, selections, *, lifecycle: ToolLifec
     try:
         with _suppress_sdk_details(), MCPClientManager(
             servers, events=events, call_id=call_id,
+            **({"trace_protocol": True} if args.trace_protocol else {}),
             **({"collect_logs": True, "log_level": args.log_level}
                if args.show_logs or args.trace_logs or args.log_level is not None else {}),
         ) as manager:
@@ -338,10 +345,22 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
             with suppress(OSError, ValueError):
                 print("MCP trace initialization failed. Tracing disabled.", file=sys.stderr)
         else:
-            from eskit.events.generated import MCP_LOG_DROPPED, MCP_LOG_RECEIVED
+            from eskit.events.generated import (
+                MCP_LOG_DROPPED, MCP_LOG_RECEIVED, MCP_PROTOCOL_CAPTURE_OMITTED,
+                MCP_PROTOCOL_NOTIFICATION, MCP_PROTOCOL_REQUEST, MCP_PROTOCOL_RESPONSE,
+            )
+
+            excluded = set()
+            if not args.trace_logs:
+                excluded.update((MCP_LOG_DROPPED, MCP_LOG_RECEIVED))
+            if not args.trace_protocol:
+                excluded.update((
+                    MCP_PROTOCOL_REQUEST, MCP_PROTOCOL_RESPONSE, MCP_PROTOCOL_NOTIFICATION,
+                    MCP_PROTOCOL_CAPTURE_OMITTED,
+                ))
 
             def trace_selected(event):
-                if args.trace_logs or event.type_id not in (MCP_LOG_DROPPED, MCP_LOG_RECEIVED):
+                if event.type_id not in excluded:
                     writer(event)
 
             tracer = trace_selected

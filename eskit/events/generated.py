@@ -45,6 +45,10 @@ MCP_PROGRESS_RECEIVED = 1033
 MCP_PROGRESS_DROPPED = 1034
 MCP_LOG_RECEIVED = 1035
 MCP_LOG_DROPPED = 1036
+MCP_PROTOCOL_REQUEST = 1037
+MCP_PROTOCOL_RESPONSE = 1038
+MCP_PROTOCOL_NOTIFICATION = 1039
+MCP_PROTOCOL_CAPTURE_OMITTED = 1040
 
 class EventEmitter:
     def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
@@ -884,6 +888,128 @@ class EventEmitter:
                 "queue_full": queue_full,
                 "oversized": oversized,
                 "invalid": invalid,
+            },
+            sources=sources,
+        )
+
+    def mcp_protocol_request(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        call_id: str | None = None,
+        direction: str,
+        boundary: str,
+        channel: str,
+        observed_at: str,
+        message: dict,
+        routing: dict | None = None,
+        http_status: int | None = None,
+        request_id: str | int | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROTOCOL_REQUEST,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "call_id": call_id,
+                "direction": direction,
+                "boundary": boundary,
+                "channel": channel,
+                "observed_at": observed_at,
+                "message": message,
+                "routing": routing,
+                "http_status": http_status,
+                "request_id": request_id,
+            },
+            sources=sources,
+        )
+
+    def mcp_protocol_response(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        call_id: str | None = None,
+        direction: str,
+        boundary: str,
+        channel: str,
+        observed_at: str,
+        message: dict,
+        routing: dict | None = None,
+        http_status: int | None = None,
+        request_id: str | int | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROTOCOL_RESPONSE,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "call_id": call_id,
+                "direction": direction,
+                "boundary": boundary,
+                "channel": channel,
+                "observed_at": observed_at,
+                "message": message,
+                "routing": routing,
+                "http_status": http_status,
+                "request_id": request_id,
+            },
+            sources=sources,
+        )
+
+    def mcp_protocol_notification(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        call_id: str | None = None,
+        direction: str,
+        boundary: str,
+        channel: str,
+        observed_at: str,
+        message: dict,
+        routing: dict | None = None,
+        http_status: int | None = None,
+        request_id: str | int | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROTOCOL_NOTIFICATION,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "call_id": call_id,
+                "direction": direction,
+                "boundary": boundary,
+                "channel": channel,
+                "observed_at": observed_at,
+                "message": message,
+                "routing": routing,
+                "http_status": http_status,
+                "request_id": request_id,
+            },
+            sources=sources,
+        )
+
+    def mcp_protocol_capture_omitted(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        dropped_count: int,
+        reasons: dict,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_PROTOCOL_CAPTURE_OMITTED,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "dropped_count": dropped_count,
+                "reasons": reasons,
             },
             sources=sources,
         )

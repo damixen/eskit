@@ -20,6 +20,7 @@ from mcp.shared.exceptions import MCPError
 
 from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome, _MODERN_VERSION
 from eskit.clients.mcp_log import LogCollector
+from eskit.clients.mcp_protocol import ProtocolBudget, ProtocolCapture
 from eskit.data_policy import SourceKind, SourceRef
 from eskit.error import ESKitError
 from eskit.events.generated import EventEmitter
@@ -105,11 +106,14 @@ class MCPClient:
         server_id: str | None = None,
         collect_logs: bool = False,
         log_level: str | None = None,
+        protocol_budget: ProtocolBudget | None = None,
     ):
         self._url = url
         self._server_id = server_id
         self._collect_logs = collect_logs or log_level is not None
         self._log_level = log_level
+        self._protocol_budget = protocol_budget
+        self._protocol = None
         self._logs = None
         self._events = None
         self._connection_id = None
@@ -149,13 +153,30 @@ class MCPClient:
             if request.get("method") in {"initialize", "server/discover"}:
                 handshake_status[:] = [response.status_code]
 
+        hooks = {"request": [self._guard.check], "response": [observe_response]}
+        if (capture := self._protocol) is not None:
+            async def observe_request(request):
+                try:
+                    await capture.outbound(request)
+                except Exception:
+                    capture.omit("observer_failure")
+
+            async def observe_body(response):
+                try:
+                    await capture.inbound(response)
+                except Exception:
+                    capture.omit("observer_failure")
+
+            hooks["request"].append(observe_request)
+            hooks["response"].append(observe_body)
+
         # Enter outside the SDK's task groups so the deadline can cancel teardown.
         with CancelScope() as teardown:
             async with httpx2.AsyncClient(
                 headers=self._headers,
                 timeout=httpx2.Timeout(self._timeout),
                 follow_redirects=False,
-                event_hooks={"request": [self._guard.check], "response": [observe_response]},
+                event_hooks=hooks,
             ) as http_client:
                 transport = streamable_http_client(self._url, http_client=http_client)
                 async with Client(
@@ -197,20 +218,22 @@ class MCPClient:
         reason = None
         try:
             if self.is_connected:
-                self._drain_logs(True)
+                self._drain_observations(True)
                 outcome = "already_connected"
                 return self
             for attempts in (1, 2):
                 self._connection_id = uuid4().hex
                 self._logs = LogCollector(monotonic()) if self._collect_logs else None
+                self._protocol = (ProtocolCapture(self._protocol_budget, call_id)
+                                  if self._protocol_budget is not None else None)
                 try:
                     try:
                         self._connect_once()
                     finally:
                         if self.is_connected:
-                            self._drain_logs(True)
+                            self._drain_observations(True)
                         else:
-                            self._finish_logs(sys.exception())
+                            self._finish_observations(sys.exception())
                 except MCPClientError as error:
                     if attempts == 2 or error.reason not in _RETRYABLE or getattr(error, "__notes__", ()):
                         outcome, reason = "failed", error.reason
@@ -288,7 +311,7 @@ class MCPClient:
         try:
             return self._call("tool discovery", list_page)
         finally:
-            self._drain_logs(True, primary=sys.exception())
+            self._drain_observations(True, primary=sys.exception())
 
     @property
     def catalog_token(self):
@@ -330,12 +353,47 @@ class MCPClient:
             finally:
                 self._logs = None
 
+    def _drain_observations(self, boundary, *, primary=None):
+        self._drain_logs(boundary, primary=primary)
+        if self._protocol is None or self._server_id is None:
+            return
+        identity = {"server_id": self._server_id, "connection_id": self._connection_id,
+                    "sources": (SourceRef(SourceKind.MCP_SERVER, self._server_id),)}
+        handlers = {
+            "request": self._events.mcp_protocol_request,
+            "response": self._events.mcp_protocol_response,
+            "notification": self._events.mcp_protocol_notification,
+        }
+        rows, omitted = self._protocol.drain(boundary)
+        try:
+            for kind, data in rows:
+                handlers[kind](**identity, **data)
+            if omitted:
+                self._events.mcp_protocol_capture_omitted(
+                    **identity, dropped_count=sum(omitted.values()), reasons=omitted,
+                )
+        except BaseException:
+            if primary is None:
+                raise
+            primary.add_note("MCP protocol event delivery failed during cleanup.")
+
+    def _finish_observations(self, primary=None):
+        try:
+            self._finish_logs(primary)
+        finally:
+            if self._protocol is not None:
+                self._protocol.close()
+                try:
+                    self._drain_observations(True, primary=primary if primary is not None else sys.exception())
+                finally:
+                    self._protocol = None
+
     def invoke_authorized(self, authorization, **progress_options) -> InvocationOutcome:
         if not self.is_connected:
             return InvocationOutcome("request_not_sent")
-        if self._logs is not None:
+        if self._logs is not None or self._protocol is not None:
             progress_options.setdefault("invalidate", self.close)
-            progress_options.update(drain_logs=self._drain_logs, log_level=self._log_level)
+            progress_options.update(drain_observations=self._drain_observations, log_level=self._log_level)
         return self._guard.invoke_blocking(self._portal, self._client, authorization, **progress_options)
 
     def _call(self, operation, call):
@@ -365,7 +423,7 @@ class MCPClient:
             except Exception:
                 raise MCPClientError("MCP client cleanup failed.") from None
         finally:
-            self._finish_logs(sys.exception())
+            self._finish_observations(sys.exception())
 
     def __enter__(self):
         return self.connect()

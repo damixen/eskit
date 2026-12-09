@@ -56,6 +56,10 @@ def test_registry_generation_preserves_existing_ids():
         1034: "mcp.progress_dropped",
         1035: "mcp.log_received",
         1036: "mcp.log_dropped",
+        1037: "mcp.protocol.request",
+        1038: "mcp.protocol.response",
+        1039: "mcp.protocol.notification",
+        1040: "mcp.protocol.capture_omitted",
     }
     generated = Path(__file__).resolve().parents[1] / "events" / "generated.py"
     assert generated.read_text() == generate(registry)
@@ -72,7 +76,7 @@ def test_non_call_command_does_not_publish_tool_events(tmp_path, capsys):
     assert received == []
 
 
-@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1037)])
+@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1041)])
 def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_id):
     definition = load_registry()["events"][str(event_id)]
     fields = definition["parameters"]
@@ -84,7 +88,7 @@ def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_
     received = []
     bus.subscribe(received.append)
     values = {
-        "str": "fixture", "Any": {"fixture": True}, "int": 1, "float": 1.0, "bool": False, "list[str]": ["fixture"],
+        "str": "fixture", "Any": {"fixture": True}, "dict": {"fixture": True}, "int": 1, "float": 1.0, "bool": False, "list[str]": ["fixture"],
         'Literal["mcp"]': "mcp", 'Literal["sync"]': "sync",
         'Literal["post_invocation", "pre_disclosure"]': "post_invocation",
         "list[dict[str, str]]": [{"operation": "redact", "reason": "privacy"}],

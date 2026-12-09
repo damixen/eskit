@@ -316,13 +316,13 @@ class InvocationGuard:
             return InvocationOutcome("unsupported_result_type", state.permitted)
         return InvocationOutcome(permitted_requests=state.permitted, raw_result=result)
 
-    def invoke_blocking(self, portal, sdk, auth, *, progress=None, publish=None, invalidate=None, drain_logs=None, log_level=None) -> InvocationOutcome:
+    def invoke_blocking(self, portal, sdk, auth, *, progress=None, publish=None, invalidate=None, drain_observations=None, log_level=None) -> InvocationOutcome:
         if self.invalidated or auth.catalog != self.catalog:
             return InvocationOutcome("stale_registration")
         if auth.invocation_id in self._consumed:
             return InvocationOutcome("authorization_consumed")
         state = _Accounting(self, auth)
-        if progress is None and drain_logs is None:
+        if progress is None and drain_observations is None:
             return self._invocation_result(lambda: portal.call(self.invoke, sdk, auth, state), state)
 
         stopped = Event()
@@ -340,16 +340,16 @@ class InvocationGuard:
         try:
             future = portal.start_task_soon(invoke_observed)
             while not future.done():
-                if drain_logs is not None:
-                    drain_logs(False)
+                if drain_observations is not None:
+                    drain_observations(False)
                 if publish is not None:
                     publish(False)
                 wait((future,), timeout=0.02)
             if progress is not None:
                 progress.close()
                 publish(True)
-            if drain_logs is not None:
-                drain_logs(True)
+            if drain_observations is not None:
+                drain_observations(True)
             return self._invocation_result(future.result, state)
         except BaseException as primary:
             if progress is not None:

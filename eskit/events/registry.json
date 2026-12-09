@@ -430,6 +430,71 @@
                 "invalid": "int"
             },
             "keyword_only": true
+        },
+        "1037": {
+            "type": "mcp.protocol.request",
+            "description": "Observed MCP JSON-RPC request",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "call_id": "str | None",
+                "direction": "str",
+                "boundary": "str",
+                "channel": "str",
+                "observed_at": "str",
+                "message": "dict",
+                "routing": "dict | None",
+                "http_status": "int | None",
+                "request_id": "str | int | None"
+            },
+            "keyword_only": true
+        },
+        "1038": {
+            "type": "mcp.protocol.response",
+            "description": "Observed MCP JSON-RPC response",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "call_id": "str | None",
+                "direction": "str",
+                "boundary": "str",
+                "channel": "str",
+                "observed_at": "str",
+                "message": "dict",
+                "routing": "dict | None",
+                "http_status": "int | None",
+                "request_id": "str | int | None"
+            },
+            "keyword_only": true
+        },
+        "1039": {
+            "type": "mcp.protocol.notification",
+            "description": "Observed MCP JSON-RPC notification",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "call_id": "str | None",
+                "direction": "str",
+                "boundary": "str",
+                "channel": "str",
+                "observed_at": "str",
+                "message": "dict",
+                "routing": "dict | None",
+                "http_status": "int | None",
+                "request_id": "str | int | None"
+            },
+            "keyword_only": true
+        },
+        "1040": {
+            "type": "mcp.protocol.capture_omitted",
+            "description": "Summary of omitted MCP protocol observations",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "dropped_count": "int",
+                "reasons": "dict"
+            },
+            "keyword_only": true
         }
     }
 }

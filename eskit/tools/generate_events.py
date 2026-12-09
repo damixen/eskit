@@ -22,6 +22,7 @@ TYPE_MAP = {
     "list": "list",
     "list[str]": "list[str]",
     "str | None": "str | None",
+    "str | int | None": "str | int | None",
     "int | None": "int | None",
     "bool | None": "bool | None",
     "list[dict[str, str]]": "list[dict[str, str]]",
@@ -30,7 +31,7 @@ TYPE_MAP = {
     "list[str | int] | None": "list[str | int] | None",
 }
 
-EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 
 
 def load_registry() -> dict:
@@ -51,6 +52,7 @@ def validate_registry(registry: dict) -> None:
         raise ValueError("Registry must contain an 'events' object")
 
     seen_types = set()
+    seen_methods = set()
     seen_ids = set()
 
     for event_id, event in events.items():
@@ -86,6 +88,10 @@ def validate_registry(registry: dict) -> None:
             raise ValueError(f"Duplicate event type: {event_type!r}")
 
         seen_types.add(event_type)
+        method = method_name(event_type)
+        if method in seen_methods:
+            raise ValueError(f"Duplicate emitter method: {method}")
+        seen_methods.add(method)
 
         # Description
         if not isinstance(event.get("description"), str):
@@ -120,7 +126,7 @@ def event_constant(event_type: str) -> str:
 
 def method_name(event_type: str) -> str:
     namespace, name = event_type.split(".", 1)
-    return name if namespace == "ai" else f"{namespace}_{name}"
+    return (name if namespace == "ai" else event_type).replace(".", "_")
 
 
 def python_type(type_name: str) -> str:
