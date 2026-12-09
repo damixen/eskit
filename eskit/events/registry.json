@@ -145,7 +145,8 @@
                 "server_url": "str | None",
                 "transport": "str",
                 "sdk_mode": "str",
-                "timeout_seconds": "float"
+                "timeout_seconds": "float",
+                "connection_id": "str | None"
             },
             "keyword_only": true
         },
@@ -167,7 +168,8 @@
                 "timeout_seconds": "float",
                 "protocol_version": "str | None",
                 "server_name": "str | None",
-                "server_version": "str | None"
+                "server_version": "str | None",
+                "connection_id": "str | None"
             },
             "keyword_only": true
         },
@@ -331,7 +333,8 @@
                 "reason": "str",
                 "delay_ms": "int",
                 "server_id": "str | None",
-                "call_id": "str | None"
+                "call_id": "str | None",
+                "connection_id": "str | None"
             },
             "keyword_only": true
         },
@@ -382,7 +385,8 @@
                 "progress": "float",
                 "total": "float | None",
                 "message": "str | None",
-                "receipt_offset_ms": "int"
+                "receipt_offset_ms": "int",
+                "received_at": "str | None"
             },
             "keyword_only": true
         },
@@ -393,6 +397,33 @@
                 "server_id": "str",
                 "tool_name": "str",
                 "call_id": "str",
+                "dropped_count": "int",
+                "queue_full": "int",
+                "oversized": "int",
+                "invalid": "int"
+            },
+            "keyword_only": true
+        },
+        "1035": {
+            "type": "mcp.log_received",
+            "description": "Connection-scoped MCP server log received",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "level": "str",
+                "logger": "str | None",
+                "data": "Any",
+                "received_at": "str",
+                "receipt_offset_ms": "int"
+            },
+            "keyword_only": true
+        },
+        "1036": {
+            "type": "mcp.log_dropped",
+            "description": "Local MCP log collector dropped records",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
                 "dropped_count": "int",
                 "queue_full": "int",
                 "oversized": "int",

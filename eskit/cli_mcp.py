@@ -34,7 +34,7 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             command, help=help_text, description=help_text,
             parents=[] if command == "list" else [trace_options],
         )
-        parser.set_defaults(function=cmd_mcp, progress=False)
+        parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
         parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
         if command == "list":
@@ -45,6 +45,11 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             parser.add_argument("tool", help="Exact original remote tool name.")
         if command == "call":
             parser.add_argument("--progress", action="store_true", help="Display progress during tool execution.")
+            parser.add_argument("--log-level", choices=(
+                "debug", "info", "notice", "warning", "error", "critical", "alert", "emergency",
+            ), help="Request a server log level during tool execution.")
+            parser.add_argument("--show-logs", action="store_true", help="Display MCP server logs.")
+            parser.add_argument("--trace-logs", action="store_true", help="Include MCP server logs in the trace.")
             parser.add_argument(
                 "-d", "--debug", dest="mcp_debug", action="store_true",
                 help="Write bounded MCP response diagnostics to stderr.",
@@ -179,6 +184,10 @@ def _run_remote(
     from eskit.ai.mcp_confirmation import confirm_mcp_invocation
     from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
 
+    if args.log_level is not None and not manager.get(args.server).supports_request_log_level:
+        with suppress(OSError, ValueError):
+            print("Remote log levels are unsupported by this MCP protocol. Collecting unsolicited logs.",
+                  file=sys.stderr)
     lifecycle.tool_name = snapshot.bindings[generated].remote_tool_name
     invocation = execute_and_process_mcp_tool(
         snapshot, servers, manager, generated, submitted,
@@ -218,6 +227,9 @@ def _prepare(args, policy_registry):
     from eskit.error import ConfigError
     from eskit.utils.config import data_policy_selections, load_config, parse_mcp_servers
 
+    if args.trace_logs and not args.trace:
+        return None, _failure("trace_required_for_logs", "--trace-logs requires --trace.")
+
     submitted = None
     if args.mcp_command == "call":
         try:
@@ -256,7 +268,11 @@ def _run(args, submitted, registry, servers, selections, *, lifecycle: ToolLifec
     result = None
     call_id = lifecycle.call_id if args.mcp_command == "call" else None
     try:
-        with _suppress_sdk_details(), MCPClientManager(servers, events=events, call_id=call_id) as manager:
+        with _suppress_sdk_details(), MCPClientManager(
+            servers, events=events, call_id=call_id,
+            **({"collect_logs": True, "log_level": args.log_level}
+               if args.show_logs or args.trace_logs or args.log_level is not None else {}),
+        ) as manager:
             result = _run_remote(
                 args, servers, manager, submitted, policy_registry=registry, selections=selections,
                 lifecycle=lifecycle, events=events,
@@ -287,8 +303,9 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
 
     submitted, policies, servers, selections = prepared
     tracer = None
+    log_listener = None
     progress_listener = None
-    if args.trace or args.progress:
+    if args.trace or args.progress or args.show_logs:
         from eskit.events.disclosure import EventDisclosure
         from eskit.events.registry import EventRegistry
 
@@ -303,11 +320,17 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
         progress_listener = MCPProgressListener(sys.stderr if args.json else sys.stdout, registry, disclosure)
         bus.subscribe(progress_listener)
 
+    if args.show_logs:
+        from eskit.events.mcp_log_listener import MCPLogListener
+
+        log_listener = MCPLogListener(sys.stderr if args.json else sys.stdout, registry, disclosure)
+        bus.subscribe(log_listener)
+
     if args.trace:
         from eskit.events.ai_tracer import AITracer
 
         try:
-            tracer = AITracer(
+            writer = AITracer(
                 bus.flow_id, Path(args.trace_path) if args.trace_path else None,
                 registry=registry, disclosure=disclosure,
             )
@@ -315,6 +338,13 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
             with suppress(OSError, ValueError):
                 print("MCP trace initialization failed. Tracing disabled.", file=sys.stderr)
         else:
+            from eskit.events.generated import MCP_LOG_DROPPED, MCP_LOG_RECEIVED
+
+            def trace_selected(event):
+                if args.trace_logs or event.type_id not in (MCP_LOG_DROPPED, MCP_LOG_RECEIVED):
+                    writer(event)
+
+            tracer = trace_selected
             bus.subscribe(tracer)
 
     events = EventEmitter(bus, isolate_listener_errors=True)
@@ -328,5 +358,7 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
             bus.unsubscribe(tracer)
         if progress_listener is not None:
             bus.unsubscribe(progress_listener)
+        if log_listener is not None:
+            bus.unsubscribe(log_listener)
 
     return _render_outcome(*outcome, as_json=args.json)

@@ -43,6 +43,8 @@ TOOL_PROCESSING_STARTED = 1031
 TOOL_PROCESSING_COMPLETED = 1032
 MCP_PROGRESS_RECEIVED = 1033
 MCP_PROGRESS_DROPPED = 1034
+MCP_LOG_RECEIVED = 1035
+MCP_LOG_DROPPED = 1036
 
 class EventEmitter:
     def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
@@ -342,6 +344,7 @@ class EventEmitter:
         transport: str,
         sdk_mode: str,
         timeout_seconds: float,
+        connection_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -354,6 +357,7 @@ class EventEmitter:
                 "transport": transport,
                 "sdk_mode": sdk_mode,
                 "timeout_seconds": timeout_seconds,
+                "connection_id": connection_id,
             },
             sources=sources,
         )
@@ -376,6 +380,7 @@ class EventEmitter:
         protocol_version: str | None = None,
         server_name: str | None = None,
         server_version: str | None = None,
+        connection_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -396,6 +401,7 @@ class EventEmitter:
                 "protocol_version": protocol_version,
                 "server_name": server_name,
                 "server_version": server_version,
+                "connection_id": connection_id,
             },
             sources=sources,
         )
@@ -692,6 +698,7 @@ class EventEmitter:
         delay_ms: int,
         server_id: str | None = None,
         call_id: str | None = None,
+        connection_id: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -702,6 +709,7 @@ class EventEmitter:
                 "delay_ms": delay_ms,
                 "server_id": server_id,
                 "call_id": call_id,
+                "connection_id": connection_id,
             },
             sources=sources,
         )
@@ -786,6 +794,7 @@ class EventEmitter:
         total: float | None = None,
         message: str | None = None,
         receipt_offset_ms: int,
+        received_at: str | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -798,6 +807,7 @@ class EventEmitter:
                 "total": total,
                 "message": message,
                 "receipt_offset_ms": receipt_offset_ms,
+                "received_at": received_at,
             },
             sources=sources,
         )
@@ -820,6 +830,56 @@ class EventEmitter:
                 "server_id": server_id,
                 "tool_name": tool_name,
                 "call_id": call_id,
+                "dropped_count": dropped_count,
+                "queue_full": queue_full,
+                "oversized": oversized,
+                "invalid": invalid,
+            },
+            sources=sources,
+        )
+
+    def mcp_log_received(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        level: str,
+        logger: str | None = None,
+        data: Any,
+        received_at: str,
+        receipt_offset_ms: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_LOG_RECEIVED,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "level": level,
+                "logger": logger,
+                "data": data,
+                "received_at": received_at,
+                "receipt_offset_ms": receipt_offset_ms,
+            },
+            sources=sources,
+        )
+
+    def mcp_log_dropped(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        dropped_count: int,
+        queue_full: int,
+        oversized: int,
+        invalid: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_LOG_DROPPED,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
                 "dropped_count": dropped_count,
                 "queue_full": queue_full,
                 "oversized": oversized,

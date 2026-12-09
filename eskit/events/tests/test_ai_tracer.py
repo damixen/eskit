@@ -100,11 +100,11 @@ def test_mcp_event_names_keep_their_existing_trace_ids(tmp_path):
     assert all(record["data"] == {"details": details} for record in records[:3])
     assert [record["data"] for record in records[3:]] == [
         {"server_id": None, "call_id": None, "server_origin": None, "server_url": None,
-         "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0},
+         "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0, "connection_id": None},
         {"attempts": 1, "outcome": "connected", "reason": None, "is_connected": True,
          "duration_ms": 5, "server_id": None, "call_id": None, "server_origin": None, "server_url": None,
          "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0,
-         "protocol_version": None, "server_name": None, "server_version": None},
+         "protocol_version": None, "server_name": None, "server_version": None, "connection_id": None},
         {"server_id": "fixture", "call_id": None, "max_tools": 12, "server_origin": None, "server_url": None,
          "transport": "streamable_http", "include": None, "exclude": []},
         {"server_id": "fixture", "call_id": None, "pages": 1, "received": 2, "evaluated": 2,

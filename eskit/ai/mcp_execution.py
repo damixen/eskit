@@ -304,7 +304,7 @@ def _execute_mcp_tool(
                     events.mcp_progress_received(
                         call_id=lifecycle.call_id, server_id=binding.server_id, tool_name=binding.remote_tool_name,
                         progress=record.progress, total=record.total, message=record.message,
-                        receipt_offset_ms=record.receipt_offset_ms, sources=lifecycle.sources,
+                        receipt_offset_ms=record.receipt_offset_ms, received_at=record.received_at, sources=lifecycle.sources,
                     )
                 if not final:
                     return

@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from math import isfinite
 from threading import Lock
 from time import monotonic
@@ -17,6 +18,7 @@ class Progress:
     total: float | None
     message: str | None
     receipt_offset_ms: int
+    received_at: str
 
 
 class ProgressCollector:
@@ -29,6 +31,7 @@ class ProgressCollector:
 
     async def receive(self, progress: float, total: float | None, message: str | None) -> None:
         received = monotonic()
+        received_at = datetime.now(timezone.utc).isoformat()
         with self._lock:
             if self._closed:
                 return
@@ -49,7 +52,7 @@ class ProgressCollector:
             if len(self._records) >= _CAPACITY:
                 self.queue_full += 1
                 return
-            self._records.append(Progress(progress, total, message, int((received - self._started) * 1000)))
+            self._records.append(Progress(progress, total, message, int((received - self._started) * 1000), received_at))
 
     def close(self) -> None:
         with self._lock:

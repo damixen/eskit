@@ -268,13 +268,15 @@ class InvocationGuard:
         except Exception:
             return None, None
 
-    async def invoke(self, sdk, auth, state, **request_options) -> InvocationOutcome:
+    async def invoke(self, sdk, auth, state, *, log_level=None, **request_options) -> InvocationOutcome:
         self._consumed.add(auth.invocation_id)
         token = _SCOPE.set(state)
         try:
             result = await sdk.session.send_request(
                 types.CallToolRequest(params=types.CallToolRequestParams(
                     name=auth.tool_name, arguments=json.loads(auth.arguments_json),
+                    **({"_meta": {"io.modelcontextprotocol/logLevel": log_level}}
+                       if log_level is not None and auth.protocol == _MODERN_VERSION else {}),
                 )),
                 _RESULT,
                 **request_options,
@@ -314,35 +316,44 @@ class InvocationGuard:
             return InvocationOutcome("unsupported_result_type", state.permitted)
         return InvocationOutcome(permitted_requests=state.permitted, raw_result=result)
 
-    def invoke_blocking(self, portal, sdk, auth, *, progress=None, publish=None, invalidate=None) -> InvocationOutcome:
+    def invoke_blocking(self, portal, sdk, auth, *, progress=None, publish=None, invalidate=None, drain_logs=None, log_level=None) -> InvocationOutcome:
         if self.invalidated or auth.catalog != self.catalog:
             return InvocationOutcome("stale_registration")
         if auth.invocation_id in self._consumed:
             return InvocationOutcome("authorization_consumed")
         state = _Accounting(self, auth)
-        if progress is None:
+        if progress is None and drain_logs is None:
             return self._invocation_result(lambda: portal.call(self.invoke, sdk, auth, state), state)
 
         stopped = Event()
 
-        async def invoke_with_progress():
+        async def invoke_observed():
+            options = {"progress_callback": progress.receive} if progress is not None else {}
             try:
-                return await self.invoke(sdk, auth, state, progress_callback=progress.receive)
+                return await self.invoke(sdk, auth, state, log_level=log_level, **options)
             finally:
-                progress.close()
+                if progress is not None:
+                    progress.close()
                 stopped.set()
 
         future = None
         try:
-            future = portal.start_task_soon(invoke_with_progress)
+            future = portal.start_task_soon(invoke_observed)
             while not future.done():
-                publish(False)
+                if drain_logs is not None:
+                    drain_logs(False)
+                if publish is not None:
+                    publish(False)
                 wait((future,), timeout=0.02)
-            progress.close()
-            publish(True)
+            if progress is not None:
+                progress.close()
+                publish(True)
+            if drain_logs is not None:
+                drain_logs(True)
             return self._invocation_result(future.result, state)
         except BaseException as primary:
-            progress.close()
+            if progress is not None:
+                progress.close()
             pending = future is None or not future.done()
             try:
                 if future is not None and pending:
@@ -356,7 +367,7 @@ class InvocationGuard:
                 state.active = False
                 self.invalidated = True
                 try:
-                    if invalidate() is not None:
+                    if invalidate is not None and invalidate() is not None:
                         primary.add_note("MCP connection cleanup failed after interruption.")
                 except BaseException:
                     primary.add_note("MCP connection cleanup failed after interruption.")

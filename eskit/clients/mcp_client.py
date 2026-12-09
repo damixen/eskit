@@ -5,8 +5,10 @@ import errno
 import json
 import socket
 import ssl
+import sys
 from time import monotonic, sleep
 from urllib.parse import urlsplit
+from uuid import uuid4
 from contextlib import ExitStack, asynccontextmanager
 
 import httpx2
@@ -16,7 +18,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
-from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome
+from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome, _MODERN_VERSION
+from eskit.clients.mcp_log import LogCollector
 from eskit.data_policy import SourceKind, SourceRef
 from eskit.error import ESKitError
 from eskit.events.generated import EventEmitter
@@ -100,9 +103,16 @@ class MCPClient:
         *,
         portal: BlockingPortal | None = None,
         server_id: str | None = None,
+        collect_logs: bool = False,
+        log_level: str | None = None,
     ):
         self._url = url
         self._server_id = server_id
+        self._collect_logs = collect_logs or log_level is not None
+        self._log_level = log_level
+        self._logs = None
+        self._events = None
+        self._connection_id = None
         self._headers = dict(headers or {})
         self._guard = InvocationGuard(url, server_id, protected_values=self._headers.values())
         self._timeout = timeout
@@ -120,6 +130,10 @@ class MCPClient:
         if self._client is None:
             raise MCPClientError("MCP client is not connected.")
         return self._client.protocol_version
+
+    @property
+    def supports_request_log_level(self) -> bool:
+        return self.protocol_version == _MODERN_VERSION
 
     @asynccontextmanager
     async def _session(self, handshake_status: list[int]):
@@ -150,6 +164,7 @@ class MCPClient:
                     read_timeout_seconds=self._timeout,
                     cache=None,
                     message_handler=self._guard.message,
+                    **({"logging_callback": self._logs.receive} if self._logs is not None else {}),
                 ) as client:
                     negotiating = False
                     self._guard.negotiating = False
@@ -163,6 +178,7 @@ class MCPClient:
 
     def connect(self, *, events: EventEmitter | None = None, call_id: str | None = None):
         events = events if events is not None else EventEmitter()
+        self._events = events
         sources = (SourceRef(SourceKind.MCP_SERVER, self._server_id),) if self._server_id is not None else ()
         settings = {
             "server_origin": mcp_server_origin(self._url),
@@ -171,18 +187,30 @@ class MCPClient:
             "sdk_mode": _SDK_MODE,
             "timeout_seconds": self._timeout,
         }
-        events.mcp_connection_started(server_id=self._server_id, call_id=call_id, sources=sources, **settings)
+        events.mcp_connection_started(
+            server_id=self._server_id, call_id=call_id, sources=sources,
+            connection_id=self._connection_id if self.is_connected else None, **settings,
+        )
         started = monotonic()
         attempts = 0
         outcome = "interrupted"
         reason = None
         try:
             if self.is_connected:
+                self._drain_logs(True)
                 outcome = "already_connected"
                 return self
             for attempts in (1, 2):
+                self._connection_id = uuid4().hex
+                self._logs = LogCollector(monotonic()) if self._collect_logs else None
                 try:
-                    self._connect_once()
+                    try:
+                        self._connect_once()
+                    finally:
+                        if self.is_connected:
+                            self._drain_logs(True)
+                        else:
+                            self._finish_logs(sys.exception())
                 except MCPClientError as error:
                     if attempts == 2 or error.reason not in _RETRYABLE or getattr(error, "__notes__", ()):
                         outcome, reason = "failed", error.reason
@@ -192,7 +220,7 @@ class MCPClient:
                     outcome = None
                     events.mcp_connection_retry(
                         failed_attempt=attempts, reason=error.reason, delay_ms=delay_ms,
-                        server_id=self._server_id, call_id=call_id, sources=sources,
+                        server_id=self._server_id, call_id=call_id, sources=sources, connection_id=self._connection_id,
                     )
                     outcome = "interrupted"
                 except Exception:
@@ -211,7 +239,8 @@ class MCPClient:
                     duration_ms=duration_ms,
                     protocol_version=getattr(self._client, "protocol_version", None),
                     server_name=getattr(server_info, "name", None), server_version=getattr(server_info, "version", None),
-                    server_id=self._server_id, call_id=call_id, sources=sources, **settings,
+                    server_id=self._server_id, call_id=call_id, sources=sources,
+                    connection_id=self._connection_id, **settings,
                 )
 
     def _connect_once(self):
@@ -256,7 +285,10 @@ class MCPClient:
             with fail_after(timeout):
                 return await self._guard.list_tools(self._client, cursor)
 
-        return self._call("tool discovery", list_page)
+        try:
+            return self._call("tool discovery", list_page)
+        finally:
+            self._drain_logs(True, primary=sys.exception())
 
     @property
     def catalog_token(self):
@@ -269,9 +301,41 @@ class MCPClient:
     def prepare_invocation(self, registration, tool, arguments):
         return self._guard.prepare(self._client.protocol_version, registration, tool, arguments)
 
+    def _drain_logs(self, final, *, primary=None):
+        if self._logs is None or self._server_id is None:
+            return
+        identity = {
+            "server_id": self._server_id, "connection_id": self._connection_id,
+            "sources": (SourceRef(SourceKind.MCP_SERVER, self._server_id),),
+        }
+        try:
+            for record in self._logs.drain(final=final):
+                self._events.mcp_log_received(**identity, **record)
+            if final:
+                queue_full, oversized, invalid = self._logs.take_drops()
+                if dropped := queue_full + oversized + invalid:
+                    self._events.mcp_log_dropped(
+                        **identity, dropped_count=dropped, queue_full=queue_full, oversized=oversized, invalid=invalid,
+                    )
+        except BaseException:
+            if primary is None:
+                raise
+            primary.add_note("MCP log delivery failed during cleanup.")
+
+    def _finish_logs(self, primary=None):
+        if self._logs is not None:
+            self._logs.close()
+            try:
+                self._drain_logs(True, primary=primary)
+            finally:
+                self._logs = None
+
     def invoke_authorized(self, authorization, **progress_options) -> InvocationOutcome:
         if not self.is_connected:
             return InvocationOutcome("request_not_sent")
+        if self._logs is not None:
+            progress_options.setdefault("invalidate", self.close)
+            progress_options.update(drain_logs=self._drain_logs, log_level=self._log_level)
         return self._guard.invoke_blocking(self._portal, self._client, authorization, **progress_options)
 
     def _call(self, operation, call):
@@ -296,12 +360,12 @@ class MCPClient:
         if stack is None:
             return
         try:
-            stack.close()
-        except Exception:
-            pass
-        else:
-            return
-        raise MCPClientError("MCP client cleanup failed.") from None
+            try:
+                stack.close()
+            except Exception:
+                raise MCPClientError("MCP client cleanup failed.") from None
+        finally:
+            self._finish_logs(sys.exception())
 
     def __enter__(self):
         return self.connect()

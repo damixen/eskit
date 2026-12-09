@@ -203,12 +203,13 @@ def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog)
         identity = {"server_id": "b", "call_id": None, "sources": (SourceRef(SourceKind.MCP_SERVER, "b"),)}
         settings = {"server_origin": "https://b.example", "server_url": "https://b.example", "transport": "streamable_http",
                     "sdk_mode": "auto", "timeout_seconds": 30.0}
-        events.mcp_connection_started.assert_called_once_with(**identity, **settings)
+        events.mcp_connection_started.assert_called_once_with(**identity, **settings, connection_id=b._connection_id)
         completed = dict(events.mcp_connection_completed.call_args.kwargs)
         assert completed.pop("duration_ms") >= 0
         assert completed == {**identity, **settings, "attempts": 0, "outcome": "already_connected",
                              "reason": None, "is_connected": True, "protocol_version": "2025-11-25",
-                             "server_name": "fixture server", "server_version": "1.2.3"}
+                             "server_name": "fixture server", "server_version": "1.2.3",
+                             "connection_id": b._connection_id}
         manager.disconnect("a")
         manager.disconnect("a")
         assert b.list_tools() is TOOLS
@@ -343,23 +344,25 @@ def test_transient_connect_timeout_retries_after_cleanup(sdk, monkeypatch):
         assert [call[0] for call in events.method_calls] == [
             "mcp_connection_started", "mcp_connection_retry", "mcp_connection_completed",
         ]
+        failed_id = events.mcp_connection_retry.call_args.kwargs["connection_id"]
+        assert failed_id != client._connection_id
         events.mcp_connection_retry.assert_called_once_with(
-            failed_attempt=1, reason="connect_timeout", delay_ms=1000, server_id=None, call_id=None, sources=(),
+            failed_attempt=1, connection_id=failed_id, reason="connect_timeout", delay_ms=1000, server_id=None, call_id=None, sources=(),
         )
         settings = {"server_origin": url, "server_url": url, "transport": "streamable_http", "sdk_mode": "auto", "timeout_seconds": 30.0}
         negotiated = {"protocol_version": "2025-11-25", "server_name": "fixture server", "server_version": "1.2.3"}
         events.mcp_connection_completed.assert_called_once_with(
             attempts=2, outcome="connected", reason=None, is_connected=True, duration_ms=1000,
-            server_id=None, call_id=None, sources=(), **settings, **negotiated,
+            server_id=None, call_id=None, sources=(), connection_id=client._connection_id, **settings, **negotiated,
         )
         events.reset_mock()
         before = list(sdk.events)
         assert client.connect(events=events, call_id="reuse") is client
         assert sdk.events == before
-        events.mcp_connection_started.assert_called_once_with(server_id=None, call_id="reuse", sources=(), **settings)
+        events.mcp_connection_started.assert_called_once_with(server_id=None, call_id="reuse", sources=(), connection_id=client._connection_id, **settings)
         events.mcp_connection_completed.assert_called_once_with(
             attempts=0, outcome="already_connected", reason=None, is_connected=True, duration_ms=0,
-            server_id=None, call_id="reuse", sources=(), **settings, **negotiated,
+            server_id=None, call_id="reuse", sources=(), connection_id=client._connection_id, **settings, **negotiated,
         )
     finally:
         client.close()
