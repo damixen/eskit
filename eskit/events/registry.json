@@ -487,12 +487,14 @@
         },
         "1040": {
             "type": "mcp.protocol.capture_omitted",
-            "description": "Summary of omitted MCP protocol observations",
+            "description": "Known omitted messages and observations with unknown message counts",
             "parameters": {
                 "server_id": "str",
                 "connection_id": "str",
                 "dropped_count": "int",
-                "reasons": "dict"
+                "reasons": "dict",
+                "unquantified_observations": "int | None",
+                "diagnostics": "list[dict] | None"
             },
             "keyword_only": true
         }

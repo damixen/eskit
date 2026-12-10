@@ -205,7 +205,7 @@ def test_success_publishes_generated_events_in_owner_thread_and_keeps_command_ou
         assert stage.data["input_content_count"] == stage.data["output_content_count"] == 1
         assert stage.data["input_has_structured_content"] is stage.data["output_has_structured_content"]
     assert all(info["duration_ms"] >= 0 for info in details if "duration_ms" in info)
-    assert rows[-1].sources == ()
+    assert rows[-1].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
     assert rows[0].sources == (SourceRef(SourceKind.MCP_SERVER, ID),)
     assert CANARY not in json.dumps(details)
 
@@ -307,13 +307,16 @@ def test_processing_metrics_records_and_trace_policy(monkeypatch):
     record = TransformationRecord(TransformationOperation.OMIT, TransformationReason.PRIVACY)
 
     def omit(data):
+        if type(data) is dict:
+            return PassResult(PassAction.PASS)
         return PassResult(PassAction.MODIFY, replace(data, structured_content=None), records=(record,))
 
     def redact_metric(data):
         return PassResult(PassAction.MODIFY, {**data, "output_content_count": None})
 
     policies = PolicyRegistry((
-        PolicyProfile("result_fixture", (SimpleNamespace(process=omit),), frozenset({DisclosureDestination.CLI_RESULT})),
+        PolicyProfile("result_fixture", (SimpleNamespace(process=omit),),
+                      frozenset({DisclosureDestination.CLI_RESULT, DisclosureDestination.CLI_TRANSCRIPT})),
         PolicyProfile("trace_fixture", (SimpleNamespace(process=redact_metric),), frozenset({DisclosureDestination.TRACE})),
     ))
     disclosure = EventDisclosure(registry=policies, selections={source: "trace_fixture"})
@@ -381,11 +384,16 @@ def test_processing_failure_or_interrupt(stage, interrupt, monkeypatch):
         )))
 
     def fail(data):
+        if type(data) is dict:
+            return PassResult(PassAction.PASS)
         if interrupt:
             raise KeyboardInterrupt
         raise RuntimeError(CANARY)
 
-    profile = PolicyProfile("fixture", (SimpleNamespace(process=fail),), frozenset({DisclosureDestination.CLI_RESULT}))
+    profile = PolicyProfile(
+        "fixture", (SimpleNamespace(process=fail),),
+        frozenset({DisclosureDestination.CLI_RESULT, DisclosureDestination.CLI_TRANSCRIPT}),
+    )
     bus = EventBus()
     rows = []
     bus.subscribe(rows.append)

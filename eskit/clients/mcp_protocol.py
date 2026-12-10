@@ -11,6 +11,9 @@ MAX_MESSAGE_BYTES = 64 * 1024
 _MAX_QUEUED_BYTES = 1024 * 1024
 _MAX_RECORDS = 64
 _MAX_TRACE_BYTES = 16 * 1024 * 1024
+_MAX_DIAGNOSTICS = 8
+_KNOWN_MEDIA = {"application/json", "text/event-stream", "text/html", "text/plain", "application/octet-stream"}
+_KNOWN_ENCODINGS = {"identity", "gzip", "br", "deflate", "zstd", "compress"}
 _ROUTING = ("MCP-Protocol-Version", "Mcp-Method", "Mcp-Name")
 
 
@@ -49,12 +52,17 @@ class ProtocolCapture:
         self._records = deque()
         self._bytes = 0
         self._dropped = Counter()
+        self._known_messages = 0
+        self._diagnostics = []
         self._closed = False
 
-    def omit(self, reason):
+    def omit(self, reason, *, known_message=False, diagnostic=None):
         with self._lock:
             if not self._closed:
                 self._dropped[reason] += 1
+                self._known_messages += known_message
+                if diagnostic is not None and len(self._diagnostics) < _MAX_DIAGNOSTICS:
+                    self._diagnostics.append({"reason": reason, **diagnostic})
 
     def close(self):
         with self._lock:
@@ -68,21 +76,34 @@ class ProtocolCapture:
                 size, kind, data = self._records.popleft()
                 self._bytes -= size
                 rows.append((kind, data))
-            dropped = dict(self._dropped) if boundary else {}
-            if boundary:
+            omissions = None
+            if boundary and self._dropped:
+                omissions = {
+                    "dropped_count": self._known_messages,
+                    "unquantified_observations": sum(self._dropped.values()) - self._known_messages,
+                    "reasons": dict(self._dropped),
+                    "diagnostics": self._diagnostics,
+                }
                 self._dropped.clear()
-            return rows, dropped
+                self._known_messages = 0
+                self._diagnostics = []
+            return rows, omissions
 
     def message(self, raw, *, outbound=False, channel="post", status=None, request_id=None,
                 tool_call=False, routing=None):
         if not self.budget.remaining:
-            self.omit("budget_exhausted")
+            self.omit("budget_exhausted", known_message=outbound)
             return
         if len(raw) > MAX_MESSAGE_BYTES:
-            self.omit("oversized")
+            self.omit("oversized", known_message=outbound)
             return
         try:
             message = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_reject_constant)
+        except (ValueError, UnicodeError, RecursionError):
+            self.omit("invalid_json", known_message=outbound)
+            return
+        kind = None
+        try:
             if type(message) is not dict or message.get("jsonrpc") != "2.0":
                 raise ValueError
             rpc_id = message.get("id")
@@ -115,7 +136,7 @@ class ProtocolCapture:
                     continue
                 nodes += 1
                 if nodes > 4096 or len(levels) > 32:
-                    self.omit("oversized")
+                    self.omit("oversized", known_message=True)
                     return
                 if type(item) is dict:
                     levels.append(iter(item.values()))
@@ -143,7 +164,8 @@ class ProtocolCapture:
                 data["request_id"] = None
             size = len(json.dumps(data, ensure_ascii=True, allow_nan=False).encode("utf-8")) + 512
         except (ValueError, UnicodeError, TypeError, RecursionError):
-            self.omit("malformed")
+            self.omit("invalid_jsonrpc_message" if kind is None else "unrepresentable_message",
+                      known_message=outbound or kind is not None)
             return
 
         with self._lock:
@@ -151,8 +173,10 @@ class ProtocolCapture:
                 return
             if len(self._records) >= _MAX_RECORDS or self._bytes + size > _MAX_QUEUED_BYTES:
                 self._dropped["queue_full"] += 1
+                self._known_messages += 1
             elif not self.budget.admit(size):
                 self._dropped["budget_exhausted"] += 1
+                self._known_messages += 1
             else:
                 self._records.append((size, kind, data))
                 self._bytes += size
@@ -169,8 +193,18 @@ class ProtocolCapture:
             return
         content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
         encoding = response.headers.get("content-encoding", "identity").strip().lower()
-        if encoding not in ("", "identity") or content_type not in ("application/json", "text/event-stream"):
-            self.omit("unsupported")
+        reason = None
+        if encoding not in ("", "identity"):
+            reason = "unsupported_content_encoding"
+        elif content_type not in ("application/json", "text/event-stream"):
+            reason = "unsupported_content_type"
+        if reason:
+            self.omit(reason, diagnostic={
+                "direction": "inbound", "channel": channel, "stage": "body_capture",
+                "http_status": response.status_code,
+                "content_type": content_type if content_type in _KNOWN_MEDIA else "other" if content_type else None,
+                "content_encoding": encoding if encoding in _KNOWN_ENCODINGS else "other" if encoding else None,
+            })
             return
         request_id, tool_call = _request_fields(response.request)
         kwargs = {"channel": channel, "status": response.status_code, "request_id": request_id, "tool_call": tool_call}
@@ -249,7 +283,7 @@ class SSECapture:
                 if self.event in (b"message", b""):
                     self.capture.message(self.data[:-1], **self.fields)
                 else:
-                    self.capture.omit("unsupported")
+                    self.capture.omit("unsupported_sse_event")
             self.data.clear()
             self.oversized = False
             self.event = b"message"

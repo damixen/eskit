@@ -218,9 +218,10 @@ def test_ai_config_uses_registered_mcp_provenance_for_trace(tmp_path, capsys, mo
 
     records = [json.loads(line) for line in trace.read_text().splitlines()]
     transformed = [record for record in records if "transformation" in record]
-    assert handler.call_count == len(transformed) == 4
+    assert handler.call_count == len(transformed) == 5
     assert all(record["data"] == {"outcome": "redacted"} for record in transformed)
-    assert all(call.args[0]["server_id"] == ID for call in handler.call_args_list)
+    assert all(call.args[0]["server_id"] == ID for call in handler.call_args_list[:-1])
+    assert transformed[-1]["type"] == "mcp.cleanup_completed"
     assert wire.calls == []
 
 

@@ -1,15 +1,17 @@
 """Source and destination policy resolution for disclosure adapters."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Generic, TypeVar
 
 from eskit.processing import ProcessingPass
+from eskit.sensitive_data import DisclosureSurface, SensitivePass
 
 
 T = TypeVar("T")
 PASSTHROUGH = "passthrough"
+SENSITIVE = "sensitive"
 
 
 class SourceKind(StrEnum):
@@ -34,6 +36,11 @@ class SourceRef:
             raise ValueError("This disclosure source kind cannot have an ID.")
 
 
+def mcp_header_names(server: Mapping) -> frozenset[str]:
+    """Only propagate configured names, including literal and templated headers."""
+    return frozenset(name.casefold() for name in server.get("headers", {}))
+
+
 class DisclosureDestination(StrEnum):
     CLI_RESULT = "cli_result"
     CLI_TRANSCRIPT = "cli_transcript"
@@ -46,6 +53,8 @@ class DisclosureDestination(StrEnum):
 class DisclosureContext:
     destination: DisclosureDestination
     sources: tuple[SourceRef, ...]
+    sensitive_headers: frozenset[str] = frozenset()
+    surface: DisclosureSurface = "data"
 
     def __post_init__(self):
         if not isinstance(self.destination, DisclosureDestination):
@@ -83,7 +92,13 @@ class PolicyRegistry(Generic[T]):
         self._passthrough: PolicyProfile[T] = PolicyProfile(
             PASSTHROUGH, (), frozenset(DisclosureDestination),
         )
-        self._profiles = {PASSTHROUGH: self._passthrough}
+        self._profiles = {
+            PASSTHROUGH: self._passthrough,
+            SENSITIVE: PolicyProfile(SENSITIVE, (SensitivePass(),), frozenset((
+                DisclosureDestination.CLI_RESULT, DisclosureDestination.CLI_TRANSCRIPT,
+                DisclosureDestination.TRACE, DisclosureDestination.EXTERNAL_LISTENER,
+            ))),
+        }
         for profile in profiles:
             if type(profile.name) is not str or not profile.name.strip() or profile.name in self._profiles:
                 raise ValueError("Each data policy must have a unique, nonempty name.")
@@ -125,7 +140,10 @@ class PolicyRegistry(Generic[T]):
 
         resolved = tuple(self._resolve_source(source, context.destination, selections) for source in sources)
         if len(resolved) == 1:
-            return resolved[0]
+            profile = resolved[0]
+            if profile.name == SENSITIVE:
+                return replace(profile, passes=(SensitivePass(context.sensitive_headers, context.surface),))
+            return profile
         if any(profile is not self._passthrough for profile in resolved):
             raise PolicyResolutionError(PolicyResolutionReason.UNSUPPORTED_MIXED_SOURCES)
         return self._passthrough

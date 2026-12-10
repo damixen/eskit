@@ -18,9 +18,10 @@ from eskit.clients.mcp_error_diagnostics import ExternalError, ResponseDiagnosti
 from eskit.clients.mcp_invocation import AuthorizationError
 from eskit.clients.mcp_policy import ConfirmationDecision, evaluate_mcp_confirmation
 from eskit.clients.mcp_progress import ProgressCollector
-from eskit.data_policy import PASSTHROUGH, SourceKind, SourceRef
+from eskit.data_policy import DisclosureDestination, PASSTHROUGH, SourceKind, SourceRef, mcp_header_names
 from eskit.events.generated import EventEmitter
 from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
+from eskit.events.disclosure import EventDisclosure
 
 if TYPE_CHECKING:
     from eskit.ai.context import CompiledContext
@@ -113,6 +114,7 @@ def execute_mcp_tool(
     lifecycle: ToolLifecycle | None = None,
     events: EventEmitter | None = None,
     disclosure_selections: Mapping[SourceRef, str] | None = None,
+    disclosure_registry=None,
     progress: bool = False,
 ) -> MCPExecutionResult:
     if lifecycle is None:
@@ -131,7 +133,7 @@ def execute_mcp_tool(
     started = monotonic()
     result = _execute_mcp_tool(context, servers, manager, tool_name, arguments,
                                confirm=confirm, lifecycle=lifecycle, events=events,
-                               disclosure_selections=disclosure_selections,
+                               disclosure_selections=disclosure_selections, disclosure_registry=disclosure_registry,
                                progress=ProgressCollector(started) if progress else None)
     events.tool_invocation_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
@@ -162,6 +164,7 @@ def _execute_mcp_tool(
     lifecycle: ToolLifecycle,
     events: EventEmitter,
     disclosure_selections: Mapping[SourceRef, str] | None,
+    disclosure_registry,
     progress: ProgressCollector | None,
 ) -> MCPExecutionResult:
     binding = context.bindings.get(tool_name)
@@ -257,15 +260,28 @@ def _execute_mcp_tool(
     if decision.required:
         destructive = decision.reason == "destructive_hint"
         try:
+            disclosure = EventDisclosure(
+                registry=disclosure_registry, selections=disclosure_selections,
+                sensitive_headers={lifecycle.source: mcp_header_names(server)},
+            )
+            view = disclosure.disclose_payload(
+                {"arguments": submitted}, lifecycle.sources, DisclosureDestination.CLI_TRANSCRIPT,
+            )
+            preview = view.data.get("arguments") if view.data is not None else None
+            if type(preview) is not dict:
+                raise ValueError("Confirmation preview could not be disclosed.")
+            transformed = view.modified or preview != submitted
             display = "\n".join([
                 "WARNING: Potentially destructive MCP operation." if destructive else "MCP operation",
                 f"Server: {json.dumps(binding.server_id, ensure_ascii=True)}",
                 f"Tool: {json.dumps(definition.name, ensure_ascii=True)}",
                 f"Policy: {server.get('policy', 'strict')}",
                 f"Reason: {decision.reason}",
-                "Arguments:",
-                json.dumps(submitted, ensure_ascii=True, allow_nan=False, indent=2),
+                "Arguments (sensitive fields redacted):" if transformed else "Arguments:",
+                json.dumps(preview, ensure_ascii=True, allow_nan=False, indent=2),
             ])
+            if transformed:
+                display += "\n\nApproval authorizes execution with the original arguments."
         except (ValueError, RecursionError):
             return outcome(MCPExecutionStatus.REJECTED, reason="unsafe_confirmation_display", failure_stage="confirmation",
                            message="MCP invocation could not be displayed safely.")

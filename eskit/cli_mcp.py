@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser
 from contextlib import contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import logging
 import math
@@ -10,9 +10,10 @@ from pathlib import Path
 import sys
 
 from eskit.command.builder import set_cli_only
-from eskit.data_policy import SourceKind, SourceRef
+from eskit.data_policy import DisclosureDestination, SourceKind, SourceRef, mcp_header_names
 from eskit.events.bus import EventBus
 from eskit.events.generated import EventEmitter
+from eskit.events.disclosure import EventDisclosure
 from eskit.exit_code import ExitCode
 from eskit.tool_lifecycle import ToolLifecycle
 
@@ -109,7 +110,26 @@ def _tool_contract(definition):
     }
 
 
-def _call_outcome(invocation):
+def _diagnostics(disclosure, source, destination, message=None, external_error=None):
+    if message is None and external_error is None:
+        return None, None
+    view = disclosure.disclose_payload(
+        {"message": message, "external_error_message": external_error.message if external_error is not None else None},
+        (source,), destination, surface="diagnostics",
+    )
+    data = view.data or {}
+    message_view = data.get("message")
+    error_view = data.get("external_error_message")
+    if message is not None:
+        message = message_view if type(message_view) is str else "MCP details withheld by data policy."
+    if external_error is not None:
+        external_error = replace(external_error, message=(
+            error_view if type(error_view) is str else "External error details withheld by data policy."
+        ))
+    return message, external_error
+
+
+def _call_outcome(invocation, disclosure, source, *, as_json):
     from eskit.ai.mcp_execution import MCPExecutionStatus
     from eskit.processing import ProcessingStatus
 
@@ -122,7 +142,9 @@ def _call_outcome(invocation):
         exit_code = ExitCode.SUCCESS
     else:
         exit_code = ExitCode.FAILURE
-    diagnostic = execution.message
+    destination = DisclosureDestination.CLI_RESULT if as_json else DisclosureDestination.CLI_TRANSCRIPT
+    message, external_error = _diagnostics(disclosure, source, destination, execution.message, execution.external_error)
+    diagnostic = message
     if processing and not accepted:
         diagnostic = processing.message or diagnostic
     if execution.status is MCPExecutionStatus.REMOTE_ERROR and not diagnostic:
@@ -133,14 +155,14 @@ def _call_outcome(invocation):
             "server_id": execution.server_id,
             "tool_name": execution.remote_tool_name,
             "reason": execution.reason,
-            "message": execution.message,
+            "message": message,
             "invocation_attempts": execution.invocation_attempts,
             "permitted_requests": execution.permitted_requests,
             "cleanup_reason": execution.cleanup_reason,
             **({"external_error": {
-                "code": execution.external_error.code,
-                "message": execution.external_error.message,
-            }} if execution.external_error is not None else {}),
+                "code": external_error.code,
+                "message": external_error.message,
+            }} if external_error is not None else {}),
         },
         "processing": {
             "status": processing.status.value, "reason": processing.reason,
@@ -151,8 +173,15 @@ def _call_outcome(invocation):
     }, diagnostic
 
 
+def _catalog_outcome(data, source, disclosure):
+    view = disclosure.disclose_payload({"data": data}, (source,), DisclosureDestination.CLI_RESULT)
+    if view.data is None or type(view.data.get("data")) is not type(data):
+        return _failure("disclosure_failed", "MCP catalog disclosure failed.")
+    return ExitCode.SUCCESS, {"data": view.data["data"]}, None
+
+
 def _run_remote(
-    args, servers, manager, submitted, *, policy_registry, selections, lifecycle: ToolLifecycle, events: EventEmitter,
+    args, servers, manager, submitted, *, policy_registry, selections, disclosure, lifecycle: ToolLifecycle, events: EventEmitter,
 ):
     from eskit.ai.context import ActivationStatus
 
@@ -167,23 +196,31 @@ def _run_remote(
         manager, args.server, servers[args.server], events=events, call_id=call_id,
     )
     if activation.status is not ActivationStatus.LOADED:
-        return _failure(activation.reason or "discovery_failed", activation.message or "MCP discovery failed.")
+        message, _ = _diagnostics(
+            disclosure, lifecycle.source,
+            DisclosureDestination.CLI_RESULT if args.json else DisclosureDestination.CLI_TRANSCRIPT,
+            activation.message,
+        )
+        return _failure(activation.reason or "discovery_failed", message or "MCP discovery failed.")
 
     names = {
         binding.remote_tool_name: generated
         for generated, binding in snapshot.bindings.items() if binding.server_id == args.server
     }
     if args.mcp_command == "tools":
-        return ExitCode.SUCCESS, {"data": [
-            {"name": name, "description": snapshot.mcp_definition(generated).description}
-            for name, generated in names.items()
-        ]}, None
+        return _catalog_outcome(
+            [{"name": name, "description": snapshot.mcp_definition(generated).description}
+             for name, generated in names.items()],
+            lifecycle.source, disclosure,
+        )
 
     generated = names.get(args.tool)
     if generated is None:
         return _failure("tool_not_registered", "The requested MCP tool is not in the selected catalog.")
     if args.mcp_command == "show":
-        return ExitCode.SUCCESS, {"data": _tool_contract(snapshot.mcp_definition(generated))}, None
+        return _catalog_outcome(
+            _tool_contract(snapshot.mcp_definition(generated)), lifecycle.source, disclosure,
+        )
 
     from eskit.ai.mcp_confirmation import confirm_mcp_invocation
     from eskit.ai.mcp_invocation import execute_and_process_mcp_tool
@@ -202,8 +239,12 @@ def _run_remote(
     if args.mcp_debug and invocation.execution.diagnostic is not None:
         from eskit.render.mcp import render_response_diagnostic
 
-        render_response_diagnostic(invocation.execution.diagnostic, invocation.execution.external_error)
-    return _call_outcome(invocation)
+        _, error = _diagnostics(
+            disclosure, lifecycle.source, DisclosureDestination.CLI_TRANSCRIPT,
+            external_error=invocation.execution.external_error,
+        )
+        render_response_diagnostic(invocation.execution.diagnostic, error)
+    return _call_outcome(invocation, disclosure, lifecycle.source, as_json=args.json)
 
 
 def _failure(reason: str, message: str):
@@ -256,7 +297,7 @@ def _prepare(args, policy_registry):
     return (submitted, registry, servers, selections), None
 
 
-def _run(args, submitted, registry, servers, selections, *, lifecycle: ToolLifecycle, events: EventEmitter):
+def _run(args, submitted, registry, servers, selections, *, disclosure, lifecycle: ToolLifecycle, events: EventEmitter):
     from eskit.clients.mcp_client import MCPClientError
     from eskit.clients.mcp_client_manager import MCPClientManager
 
@@ -281,12 +322,17 @@ def _run(args, submitted, registry, servers, selections, *, lifecycle: ToolLifec
                if args.show_logs or args.trace_logs or args.log_level is not None else {}),
         ) as manager:
             result = _run_remote(
-                args, servers, manager, submitted, policy_registry=registry, selections=selections,
+                args, servers, manager, submitted, policy_registry=registry, selections=selections, disclosure=disclosure,
                 lifecycle=lifecycle, events=events,
             )
     except MCPClientError as error:
         if result is None:
-            return _failure(error.reason, str(error))
+            message, _ = _diagnostics(
+                disclosure, lifecycle.source,
+                DisclosureDestination.CLI_RESULT if args.json else DisclosureDestination.CLI_TRANSCRIPT,
+                str(error),
+            )
+            return _failure(error.reason, message)
         _, payload, diagnostic = result
         cleanup = "MCP session cleanup failed."
         return ExitCode.FAILURE, {**payload, "cleanup_reason": "client_cleanup_failed"}, (
@@ -312,15 +358,17 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
     tracer = None
     log_listener = None
     progress_listener = None
+    disclosure = EventDisclosure(
+        registry=policies, selections=selections,
+        sensitive_headers={SourceRef(SourceKind.MCP_SERVER, name): mcp_header_names(server)
+                           for name, server in servers.items()},
+    )
     if args.trace or args.progress or args.show_logs:
-        from eskit.events.disclosure import EventDisclosure
         from eskit.events.registry import EventRegistry
 
         if bus is None:
             bus = EventBus()
         registry = EventRegistry()
-        disclosure = EventDisclosure(registry=policies, selections=selections)
-
     if args.progress:
         from eskit.events.mcp_progress_listener import MCPProgressListener
 
@@ -370,7 +418,7 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
     try:
         outcome = _run(
             args, submitted, policies, servers, selections,
-            lifecycle=ToolLifecycle(implementation="mcp"), events=events,
+            disclosure=disclosure, lifecycle=ToolLifecycle(implementation="mcp"), events=events,
         )
     finally:
         if tracer is not None:

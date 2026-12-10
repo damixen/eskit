@@ -10,6 +10,7 @@ from anyio.from_thread import start_blocking_portal
 from eskit.clients.mcp_client import MCPClient, MCPClientError
 from eskit.clients.mcp_protocol import ProtocolBudget
 from eskit.config.types import MCPServerConfig
+from eskit.data_policy import SourceKind, SourceRef
 from eskit.events.generated import EventEmitter
 
 
@@ -36,6 +37,7 @@ class MCPClientManager:
         self._clients: dict[str, MCPClient] = {}
         self._portal = None
         self._runtime = ExitStack()
+        self._runtime_sources: set[str] = set()
 
     def _server(self, server_id: str) -> MCPServerConfig:
         if server_id not in self._servers:
@@ -79,6 +81,7 @@ class MCPClientManager:
                     reason="runtime_start_failed",
                 ) from None
 
+        self._runtime_sources.add(server_id)
         client = MCPClient(server["url"], headers=headers, portal=self._portal, server_id=server_id, **self._observation_options)
         try:
             client.connect(events=self._events, call_id=self._call_id)
@@ -139,6 +142,7 @@ class MCPClientManager:
         clients, self._clients = self._clients, {}
         runtime, self._runtime = self._runtime, ExitStack()
         had_runtime = self._portal is not None
+        source_ids, self._runtime_sources = self._runtime_sources, set()
         self._portal = None
 
         failures = []
@@ -164,6 +168,7 @@ class MCPClientManager:
             try:
                 self._events.mcp_cleanup_completed(
                     outcome="failed" if failures else "closed", clients=len(clients), call_id=self._call_id,
+                    sources=tuple(SourceRef(SourceKind.MCP_SERVER, name) for name in sorted(source_ids)) if len(source_ids) == 1 else (),
                 )
             except Exception:
                 failures.append("MCP cleanup outcome could not be recorded.")

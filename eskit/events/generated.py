@@ -1001,6 +1001,8 @@ class EventEmitter:
         connection_id: str,
         dropped_count: int,
         reasons: dict,
+        unquantified_observations: int | None = None,
+        diagnostics: list[dict] | None = None,
         sources: tuple[SourceRef, ...] = (),
     ) -> None:
         self._emit(
@@ -1010,6 +1012,8 @@ class EventEmitter:
                 "connection_id": connection_id,
                 "dropped_count": dropped_count,
                 "reasons": reasons,
+                "unquantified_observations": unquantified_observations,
+                "diagnostics": diagnostics,
             },
             sources=sources,
         )

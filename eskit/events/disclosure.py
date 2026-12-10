@@ -18,6 +18,7 @@ from eskit.events.event import Event
 from eskit.events.payload import copy_normalized_payload, normalize_payload
 from eskit.events.registry import EventRegistry
 from eskit.processing import ProcessingStatus, TransformationRecord, run_processing
+from eskit.sensitive_data import DisclosureSurface
 
 
 UNKNOWN_SOURCES = (SourceRef(SourceKind.UNKNOWN),)
@@ -88,12 +89,15 @@ class EventDisclosure:
         *,
         registry: PolicyRegistry[dict] | None = None,
         selections: Mapping[SourceRef, str] | None = None,
+        sensitive_headers: Mapping[SourceRef, frozenset[str]] | None = None,
     ) -> None:
         self._registry = registry if registry is not None else PolicyRegistry()
         self._selections = dict(selections) if selections is not None else {}
+        self._sensitive_headers = dict(sensitive_headers) if sensitive_headers is not None else {}
 
-    def _resolve(self, sources, destination):
-        return self._registry.resolve(DisclosureContext(destination, sources or UNKNOWN_SOURCES), self._selections)
+    def _resolve(self, sources, destination, surface="data"):
+        headers = self._sensitive_headers.get(sources[0], frozenset()) if len(sources) == 1 else frozenset()
+        return self._registry.resolve(DisclosureContext(destination, sources or UNKNOWN_SOURCES, headers, surface), self._selections)
 
     def allows_passthrough(
         self, sources: tuple[SourceRef, ...], destination: DisclosureDestination,
@@ -118,18 +122,27 @@ class EventDisclosure:
             return None
 
     def disclose(self, event: Event, event_type: str, destination: DisclosureDestination) -> EventView:
+        return self._disclose(event.data, event.sources, event_type, destination, valid_envelope(event))
+
+    def disclose_payload(
+        self, data: dict, sources: tuple[SourceRef, ...], destination: DisclosureDestination,
+        *, surface: DisclosureSurface = "data",
+    ) -> EventView:
+        return self._disclose(data, sources, "", destination, True, surface)
+
+    def _disclose(self, payload, sources, event_type, destination, envelope_valid, surface="data"):
         try:
-            policy = self._resolve(event.sources, destination)
+            policy = self._resolve(sources, destination, surface)
         except PolicyResolutionError as error:
             return EventView(status=ProcessingStatus.BLOCKED, reason=error.reason.value)
         except Exception:
             return EventView(status=ProcessingStatus.FAILED, reason="policy_resolution_failed")
         if policy.name == PASSTHROUGH:
-            return EventView(data=event.data, passthrough=True)
+            return EventView(data=payload, passthrough=True)
         try:
-            if not valid_envelope(event):
+            if not envelope_valid:
                 raise ValueError("Invalid event envelope.")
-            source = normalize_payload(event.data)
+            source = normalize_payload(payload)
             result = run_processing(source, policy.passes, copy_data=copy_normalized_payload)
             if result.status is ProcessingStatus.BLOCKED:
                 return EventView(status=ProcessingStatus.BLOCKED, reason="policy_blocked")

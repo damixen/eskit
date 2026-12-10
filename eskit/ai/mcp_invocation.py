@@ -43,7 +43,7 @@ def execute_and_process_mcp_tool(
         events = EventEmitter()
     execution = execute_mcp_tool(
         context, servers, manager, tool_name, arguments, confirm=confirm, lifecycle=lifecycle, events=events,
-        disclosure_selections=disclosure_selections, progress=progress,
+        disclosure_selections=disclosure_selections, disclosure_registry=disclosure_registry, progress=progress,
     )
     if not can_process_mcp_result(execution):
         return ProcessedMCPInvocation(replace(execution, raw_result=None), None)

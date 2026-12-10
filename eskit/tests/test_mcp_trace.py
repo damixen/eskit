@@ -138,7 +138,10 @@ def test_trace_uses_configured_destination_policy_independently(tmp_path, monkey
     assert json.loads(capsys.readouterr().out)["processing"]["status"] == "accepted"
     rows = records(trace)
     cleanup = next(row for row in rows if row["type"] == "mcp.cleanup_completed")
-    assert cleanup["disclosure"]["reason"] == "unresolved_source" and cleanup["data"] == {}
+    if trace_allowed:
+        assert cleanup["data"]["outcome"] == "closed"
+    else:
+        assert cleanup["disclosure"]["reason"] == "unsupported_destination" and cleanup["data"] == {}
     started = next(row for row in rows if row["type"] == "tool.invocation_started")
     if trace_allowed:
         assert started["data"]["server_id"] == ID

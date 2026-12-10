@@ -370,7 +370,7 @@ class MCPClient:
                 handlers[kind](**identity, **data)
             if omitted:
                 self._events.mcp_protocol_capture_omitted(
-                    **identity, dropped_count=sum(omitted.values()), reasons=omitted,
+                    **identity, **omitted,
                 )
         except BaseException:
             if primary is None:

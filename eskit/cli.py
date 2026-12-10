@@ -25,7 +25,7 @@ from eskit.error import ConfigError, ESKitError, ConfigNotFoundError, CurrentHos
 from eskit.cache.store import check_cache_version
 from eskit.command.builder import describe_parser, set_cli_only
 from eskit.utils.input import confirm_delete
-from eskit.data_policy import PolicyRegistry, SourceKind, SourceRef
+from eskit.data_policy import DisclosureDestination, PolicyRegistry, SourceKind, SourceRef, mcp_header_names
 from eskit.events.bus import EventBus
 from eskit.events.disclosure import EventDisclosure, INDEPENDENT_SOURCES
 from eskit.events.ai_cli_listener import AICLIListener
@@ -1287,6 +1287,8 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
     bus = EventBus()
     disclosure = event_disclosure if event_disclosure is not None else EventDisclosure(
         registry=policies, selections=selections,
+        sensitive_headers={SourceRef(SourceKind.MCP_SERVER, name): mcp_header_names(server)
+                           for name, server in mcp_servers.items()},
     )
     bus.subscribe(AICLIListener(verbose=args.verbose, registry=registry, disclosure=disclosure))
     if args.trace:
@@ -1348,18 +1350,41 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
         raise
 
 
-def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, disclosure):
-    from eskit.ai.tool import tools_to_json
+def _disclosed_ai_catalog(compiled, disclosure):
+    """Disclose each remote entry using its registered or configured source."""
+    destination = DisclosureDestination.TRACE
+    bindings = compiled.bindings
+    tools = []
+    for tool in compiled.tools:
+        binding = bindings.get(tool.name)
+        if binding is None:
+            tools.append(tool.to_dict())
+            continue
+        source = SourceRef(SourceKind.MCP_SERVER, binding.server_id)
+        view = disclosure.disclose_payload({"tool": tool.to_dict()}, (source,), destination)
+        if view.data is not None and type(view.data.get("tool")) is dict:
+            tools.append(view.data["tool"])
 
+    overview = {}
+    for name, entry in compiled.external_overview.items():
+        source = SourceRef(SourceKind.MCP_SERVER, name)
+        view = disclosure.disclose_payload({"entry": entry}, (source,), destination)
+        if view.data is not None and type(view.data.get("entry")) is dict:
+            overview[name] = view.data["entry"]
+    return tools, overview
+
+
+def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, disclosure):
     compiled = builder.get_context()
     optimized_command_ir = compiled.command_ir
     if args.output_command_json:
+        tools, overview = _disclosed_ai_catalog(compiled, disclosure)
         with open("tools.json", "w", encoding="UTF-8") as file:
-            file.write(tools_to_json(list(compiled.tools)))
+            json.dump(tools, file, indent=2)
         with open(args.output_command_json, "w", encoding="UTF-8") as file:
             json.dump(optimized_command_ir, file)
         with open("external_overview.json", "w", encoding="UTF-8") as file:
-            json.dump(compiled.external_overview, file)
+            json.dump(overview, file)
 
     if not args.question:
         return ExitCode.SUCCESS

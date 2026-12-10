@@ -67,7 +67,8 @@ def test_sse_oversize_resynchronizes_and_reports_incomplete(monkeypatch):
     asyncio.run(interrupted())
     rows, omitted = capture.drain(True)
     assert [row[0] for row in rows] == ["notification"]
-    assert omitted == {"oversized": 1, "incomplete": 1}
+    assert omitted["reasons"] == {"oversized": 1, "incomplete": 1}
+    assert omitted["dropped_count"] == 0 and omitted["unquantified_observations"] == 2
     assert source.closed == source.iterations == 1
 
 
@@ -89,10 +90,17 @@ def test_json_stream_validation_forwarding_and_local_limits(monkeypatch):
     monkeypatch.setattr(mcp_protocol, "_MAX_RECORDS", 1)
     for _ in range(2):
         capture.message(b'{"jsonrpc":"2.0","method":"fixture"}')
-    assert capture.drain(True)[1] == {"malformed": 2, "queue_full": 1}
+    omitted = capture.drain(True)[1]
+    assert omitted["reasons"] == {"unrepresentable_message": 1, "invalid_json": 1, "queue_full": 1}
+    assert omitted["dropped_count"] == 2 and omitted["unquantified_observations"] == 1
     capture.budget.remaining = 1
     capture.message(b'{"jsonrpc":"2.0","method":"fixture"}')
-    assert capture.drain(True)[1] == {"budget_exhausted": 1}
+    omitted = capture.drain(True)[1]
+    assert omitted["reasons"] == {"budget_exhausted": 1}
+    assert omitted["dropped_count"] == 1 and omitted["unquantified_observations"] == 0
+    capture.message(b'{"jsonrpc":"2.0","method":"fixture"}')
+    omitted = capture.drain(True)[1]
+    assert omitted["dropped_count"] == 0 and omitted["unquantified_observations"] == 1
 
 
 def run_cli(path, *flags, bus=None, policies=None):
@@ -266,3 +274,33 @@ def test_protocol_negotiation_retry_and_pagination(tmp_path, monkeypatch, capsys
         else:
             first, second = [data["message"] for data in requests if data["message"]["method"] == "tools/list"]
             assert "cursor" not in first["params"] and second["params"]["cursor"] == "fixture-next"
+
+
+def test_unsupported_bodies_are_not_counted_as_messages_or_read():
+    capture = ProtocolCapture(ProtocolBudget(), None)
+    source = Chunks(b"unread")
+    request = httpx2.Request("POST", "https://fixture.invalid/mcp", content=b"{}")
+
+    async def run():
+        for headers in [
+            {"Content-Type": "application/json; diagnostic=private", "Content-Encoding": "gzip"},
+            {"Content-Type": "text/html"},
+            *[{"Content-Type": "application/x-synthetic-secret"}] * 10,
+        ]:
+            response = httpx2.Response(502, request=request, headers=headers, stream=source)
+            await capture.inbound(response)
+            assert response.stream is source
+
+    asyncio.run(run())
+    rows, omitted = capture.drain(True)
+    assert rows == [] and source.iterations == source.closed == 0
+    assert omitted["dropped_count"] == 0 and omitted["unquantified_observations"] == 12
+    assert omitted["reasons"] == {"unsupported_content_encoding": 1, "unsupported_content_type": 11}
+    diagnostics = omitted["diagnostics"]
+    assert len(diagnostics) == 8
+    assert diagnostics[0] == {
+        "direction": "inbound", "channel": "post", "stage": "body_capture", "http_status": 502,
+        "reason": "unsupported_content_encoding", "content_type": "application/json", "content_encoding": "gzip",
+    }
+    assert diagnostics[1]["content_type"] == "text/html" and diagnostics[2]["content_type"] == "other"
+    assert "synthetic-secret" not in repr(diagnostics) and "private" not in repr(diagnostics)

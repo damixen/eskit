@@ -223,6 +223,7 @@ def test_manager_shares_portal_and_recovers_after_failed_connection(sdk, caplog)
         ("portal-close", None),
     ]
     assert not sdk.portal_threads[0].is_alive()
+    assert events.mcp_cleanup_completed.call_args.kwargs["sources"] == ()
     manager.close()
     with manager:
         assert manager.connect("a").is_connected
@@ -597,7 +598,7 @@ def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path,
     seen = []
 
     def record(data):
-        seen.append(data["server_id"])
+        seen.append(data.get("server_id"))
         return PassResult(PassAction.MODIFY, {"outcome": "fixture"})
 
     registry = PolicyRegistry((PolicyProfile(
@@ -617,9 +618,9 @@ def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path,
 
     assert args.function(args, event_disclosure=disclosure) == 0
     records = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert seen == ["a"] * 4
+    assert seen == ["a"] * 4 + [None]
     accepted = [record for record in records if "transformation" in record]
-    assert len(accepted) == 4
+    assert len(accepted) == 5
     assert all(record["data"] == {"outcome": "fixture"} for record in accepted)
     aggregate = next(record for record in records if record["type"] == "mcp.cleanup_completed")
-    assert aggregate["disclosure"]["reason"] == "unresolved_source" and aggregate["data"] == {}
+    assert aggregate["data"] == {"outcome": "fixture"}

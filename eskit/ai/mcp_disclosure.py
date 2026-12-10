@@ -14,6 +14,7 @@ from eskit.data_policy import (
     PolicyResolutionError,
     SourceKind,
     SourceRef,
+    mcp_header_names,
 )
 from eskit.processing import PassAction, ProcessingResult, ProcessingStatus, TransformationRecord, run_processing
 
@@ -80,7 +81,7 @@ def disclose_mcp_result(
         definition = context.mcp_definition(registered_tool_name)
         server = servers[binding.server_id]
         source_ref = SourceRef(SourceKind.MCP_SERVER, binding.server_id)
-        disclosure_context = DisclosureContext(DisclosureDestination.CLI_RESULT, (source_ref,))
+        disclosure_context = DisclosureContext(DisclosureDestination.CLI_RESULT, (source_ref,), mcp_header_names(server))
         policy = (registry if registry is not None else PolicyRegistry()).resolve(
             disclosure_context, selections if selections is not None else {},
         )
