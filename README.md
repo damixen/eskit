@@ -159,6 +159,27 @@ eskit ai "show me the latest snapshots" \
   --model claude-haiku-4-5-20251001
 ```
 
+### MCP protocol tracing
+
+Add `--trace --trace-protocol` to a traced MCP command. Use `--trace-path` to choose the JSONL output file.
+
+```bash
+eskit mcp status SERVER --config CONFIG.json --trace --trace-protocol --trace-path ./mcp-status.jsonl
+```
+
+ESKit chooses one inbound observer per connection attempt. The stock MCP Python SDK uses HTTP-based capture. A compatible experimental SDK build exposing `inbound_payload_observer` uses the SDK's decoded JSON bodies and framed SSE data before JSON-RPC validation. This preserves original remote envelopes and IDs in captured messages, subject to capture limits and trace disclosure. The experimental callback is a local development capability.
+
+HTTP capture can report unsupported encodings and incomplete bodies. The SDK observer reports omissions for payloads presented to capture and can observe gzip JSON and SSE through the SDK's decoder. Unsupported media and incomplete SSE frames may never reach that callback. Protocol tracing records JSON-RPC observations and does not provide an HTTP exchange log. Outbound observation remains after ESKit's request guard.
+
+The MCP CLI has no flag to enable general debug logging. `mcp call --debug` enables bounded response diagnostics. To see the selected observer during local development, enable the specific logger through Python while running the normal CLI entry point:
+
+```bash
+python -c 'import logging; from eskit.cli import main; logging.getLogger("eskit.clients.mcp_client").setLevel(logging.DEBUG); raise SystemExit(main())' \
+  mcp status SERVER --config CONFIG.json --trace --trace-protocol --trace-path ./mcp-status.jsonl
+```
+
+Look for `MCP inbound protocol observation: http` or `MCP inbound protocol observation: sdk` on stderr.
+
 ### Data disclosure policy
 
 Choose the AI session's configuration with `eskit ai --config`. Native tools inherit that validated configuration for the session and can select hosts within it.

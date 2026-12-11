@@ -1,0 +1,212 @@
+--- a/src/mcp/client/streamable_http.py
++++ b/src/mcp/client/streamable_http.py
+@@ -7,6 +7,7 @@
+ from collections.abc import AsyncGenerator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
++from typing import Literal
+ 
+ import anyio
+ import httpx2
+@@ -108,10 +109,27 @@
+     modern: bool
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class InboundPayloadContext:
++    framing: Literal["json", "sse"]
++    channel: Literal["post", "session_stream", "request_resume"]
++    http_status: int
++    initiating_request_id: RequestId | None
++
++
++InboundPayloadObserver = Callable[[bytes | str, InboundPayloadContext], None]
++
++
+ class StreamableHTTPTransport:
+     """StreamableHTTP client transport implementation."""
+ 
+-    def __init__(self, url: str, *, max_sse_event_size: int | None = DEFAULT_MAX_SSE_EVENT_SIZE) -> None:
++    def __init__(
++        self,
++        url: str,
++        *,
++        max_sse_event_size: int | None = DEFAULT_MAX_SSE_EVENT_SIZE,
++        inbound_payload_observer: InboundPayloadObserver | None = None,
++    ) -> None:
+         """Initialize the StreamableHTTP transport.
+ 
+         Args:
+@@ -122,6 +140,7 @@
+             raise ValueError("max_sse_event_size must be positive or None")
+         self.url = url
+         self.max_sse_event_size = max_sse_event_size
++        self._inbound_payload_observer = inbound_payload_observer
+         self.session_id: str | None = None
+         # Captured from each stamped message's metadata, synchronously in the
+         # post_writer loop so the cache always reflects wire order (a POST task's
+@@ -171,12 +190,23 @@
+             self.session_id = new_session_id
+             logger.info(f"Received session ID: {self.session_id}")
+ 
++    def _observe_payload(self, payload: bytes | str, context: InboundPayloadContext) -> None:
++        observer = self._inbound_payload_observer
++        if observer is not None:
++            try:
++                observer(payload, context)
++            except Exception:
++                # Observer failures must not become protocol failures.
++                pass
++
+     async def _handle_sse_event(
+         self,
+         sse: ServerSentEvent,
+         read_stream_writer: StreamWriter,
+         original_request_id: RequestId | None = None,
+         resumption_callback: Callable[[str], Awaitable[None]] | None = None,
++        *,
++        observation: InboundPayloadContext | None = None,
+     ) -> bool:
+         """Handle an SSE event, returning True if the response is complete."""
+         if sse.event == "message":
+@@ -186,6 +216,8 @@
+                 if sse.id and resumption_callback:
+                     await resumption_callback(sse.id)
+                 return False
++            if observation is not None:
++                self._observe_payload(sse.data, observation)
+             try:
+                 message = jsonrpc_message_adapter.validate_json(sse.data, by_name=False)
+                 logger.debug(f"SSE message: {message}")
+@@ -246,6 +278,11 @@
+                     event_source.response.raise_for_status()
+                     logger.debug("GET SSE connection established")
+ 
++                    observation = None
++                    if self._inbound_payload_observer is not None:
++                        observation = InboundPayloadContext(
++                            "sse", "session_stream", event_source.response.status_code, None
++                        )
+                     async for sse in event_source:
+                         # Track last event ID for reconnection
+                         if sse.id:
+@@ -254,7 +291,7 @@
+                         if sse.retry is not None:
+                             retry_interval_ms = sse.retry
+ 
+-                        await self._handle_sse_event(sse, read_stream_writer)
++                        await self._handle_sse_event(sse, read_stream_writer, observation=observation)
+ 
+                     # Stream ended normally (server closed) - reset attempt counter
+                     attempt = 0
+@@ -297,6 +334,11 @@
+                 return
+             event_source.response.raise_for_status()
+             logger.debug("Resumption GET SSE connection established")
++            observation = None
++            if self._inbound_payload_observer is not None:
++                observation = InboundPayloadContext(
++                    "sse", "request_resume", event_source.response.status_code, original_request_id
++                )
+ 
+             try:
+                 async for sse in event_source:  # pragma: no branch
+@@ -305,6 +347,7 @@
+                         ctx.read_stream_writer,
+                         original_request_id,
+                         ctx.metadata.on_resumption_token_update if ctx.metadata else None,
++                        observation=observation,
+                     )
+                     if is_complete:
+                         await event_source.response.aclose()
+@@ -404,6 +447,10 @@
+                     if response.headers.get("content-type", "").lower().startswith("application/json"):
+                         try:
+                             body = await response.aread()
++                            if self._inbound_payload_observer is not None:
++                                self._observe_payload(
++                                    body, InboundPayloadContext("json", "post", response.status_code, message.id)
++                                )
+                             parsed = jsonrpc_message_adapter.validate_json(body, by_name=False)
+                             if isinstance(parsed, JSONRPCError):
+                                 # The server may have set `id: null` (request rejected before its
+@@ -455,6 +502,10 @@
+         """Handle JSON response from the server."""
+         try:
+             content = await response.aread()
++            if self._inbound_payload_observer is not None:
++                self._observe_payload(
++                    content, InboundPayloadContext("json", "post", response.status_code, request_id)
++                )
+             message = jsonrpc_message_adapter.validate_json(content, by_name=False)
+             session_message = SessionMessage(message)
+             await read_stream_writer.send(session_message)
+@@ -480,6 +531,11 @@
+ 
+         try:
+             event_source = EventSource(response, max_event_size=self.max_sse_event_size)
++            observation = None
++            if self._inbound_payload_observer is not None:
++                observation = InboundPayloadContext(
++                    "sse", "post", response.status_code, original_request_id
++                )
+             async for sse in event_source:  # pragma: no branch
+                 # Track last event ID for potential reconnection
+                 if sse.id:
+@@ -494,6 +550,7 @@
+                     ctx.read_stream_writer,
+                     original_request_id=original_request_id,
+                     resumption_callback=(ctx.metadata.on_resumption_token_update if ctx.metadata else None),
++                    observation=observation,
+                 )
+                 # If the SSE event indicates completion, like returning response/error
+                 # break the loop
+@@ -570,6 +627,11 @@
+                 content_type = event_source.response.headers.get("content-type", "").partition(";")[0]
+                 is_sse_response = content_type.strip().lower() == "text/event-stream"
+                 logger.info("Reconnected to SSE stream")
++                observation = None
++                if self._inbound_payload_observer is not None:
++                    observation = InboundPayloadContext(
++                        "sse", "request_resume", event_source.response.status_code, original_request_id
++                    )
+ 
+                 # Track for potential further reconnection
+                 reconnect_last_event_id: str = last_event_id
+@@ -586,6 +648,7 @@
+                         ctx.read_stream_writer,
+                         original_request_id,
+                         ctx.metadata.on_resumption_token_update if ctx.metadata else None,
++                        observation=observation,
+                     )
+                     if is_complete:
+                         await event_source.response.aclose()
+@@ -716,6 +779,7 @@
+     http_client: httpx2.AsyncClient | None = None,
+     terminate_on_close: bool = True,
+     max_sse_event_size: int | None = DEFAULT_MAX_SSE_EVENT_SIZE,
++    inbound_payload_observer: InboundPayloadObserver | None = None,
+ ) -> AsyncGenerator[TransportStreams, None]:
+     """Client transport for StreamableHTTP.
+ 
+@@ -734,6 +798,9 @@
+         terminate_on_close: If True, send a DELETE request to terminate the session when the context exits.
+         max_sse_event_size: Maximum bytes buffered for one SSE event. None disables the limit.
+             JSON responses are not affected.
++        inbound_payload_observer: Optional inline callback for remote JSON bytes or SSE
++            message data before validation. The callback may receive invalid input.
++            Ordinary callback exceptions do not affect transport processing.
+ 
+     Yields:
+         Tuple containing:
+@@ -751,7 +818,9 @@
+         # Create default client with recommended MCP timeouts
+         client = create_mcp_http_client()
+ 
+-    transport = StreamableHTTPTransport(url, max_sse_event_size=max_sse_event_size)
++    transport = StreamableHTTPTransport(
++        url, max_sse_event_size=max_sse_event_size, inbound_payload_observer=inbound_payload_observer
++    )
+ 
+     logger.debug(f"Connecting to StreamableHTTP endpoint: {url}")
+ 

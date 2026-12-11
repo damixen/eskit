@@ -228,6 +228,16 @@ class InvocationGuard:
         state.request = request
         state.request_id = payload["id"]
 
+    def matches_permitted_call(self, request_id: int | str | None) -> bool:
+        state = _SCOPE.get()
+        return (
+            state is not None and state.guard is self and state.active
+            and not state.violation and not self.invalidated
+            and state.permitted == 1 and state.request is not None
+            and type(request_id) in (int, str)
+            and type(request_id) is type(state.request_id) and request_id == state.request_id
+        )
+
     async def observe_response(self, response):
         state = _SCOPE.get()
         if (

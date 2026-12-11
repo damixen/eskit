@@ -2,7 +2,9 @@
 
 from collections.abc import Mapping
 import errno
+from inspect import Parameter, signature
 import json
+import logging
 import socket
 import ssl
 import sys
@@ -27,6 +29,7 @@ from eskit.events.generated import EventEmitter
 
 
 MCP_TRANSPORT = "streamable_http"
+logger = logging.getLogger(__name__)
 _SDK_MODE = "auto"
 _RETRYABLE = {"connect_timeout", "connection_unavailable", "service_unavailable"}
 _CLEANUP_SECONDS = 5.0
@@ -142,10 +145,11 @@ class MCPClient:
     @asynccontextmanager
     async def _session(self, handshake_status: list[int]):
         negotiating = True
+        guard = self._guard
 
         async def observe_response(response):
             if not negotiating:
-                await self._guard.observe_response(response)
+                await guard.observe_response(response)
                 return
             if response.request.method != "POST":
                 return
@@ -153,7 +157,8 @@ class MCPClient:
             if request.get("method") in {"initialize", "server/discover"}:
                 handshake_status[:] = [response.status_code]
 
-        hooks = {"request": [self._guard.check], "response": [observe_response]}
+        hooks = {"request": [guard.check], "response": [observe_response]}
+        transport_options = {}
         if (capture := self._protocol) is not None:
             async def observe_request(request):
                 try:
@@ -167,8 +172,26 @@ class MCPClient:
                 except Exception:
                     capture.omit("observer_failure")
 
+            def observe_payload(payload, context):
+                try:
+                    capture.inbound_sdk(
+                        payload, context,
+                        tool_call=context.channel == "post"
+                        and guard.matches_permitted_call(context.initiating_request_id),
+                    )
+                except Exception:
+                    capture.omit("observer_failure")
+
             hooks["request"].append(observe_request)
-            hooks["response"].append(observe_body)
+            parameter = signature(streamable_http_client).parameters.get("inbound_payload_observer")
+            if parameter is not None and parameter.kind in (
+                Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                transport_options["inbound_payload_observer"] = observe_payload
+                logger.debug("MCP inbound protocol observation: sdk")
+            else:
+                hooks["response"].append(observe_body)
+                logger.debug("MCP inbound protocol observation: http")
 
         # Enter outside the SDK's task groups so the deadline can cancel teardown.
         with CancelScope() as teardown:
@@ -178,21 +201,21 @@ class MCPClient:
                 follow_redirects=False,
                 event_hooks=hooks,
             ) as http_client:
-                transport = streamable_http_client(self._url, http_client=http_client)
+                transport = streamable_http_client(self._url, http_client=http_client, **transport_options)
                 async with Client(
                     transport,
                     mode=_SDK_MODE,
                     read_timeout_seconds=self._timeout,
                     cache=None,
-                    message_handler=self._guard.message,
+                    message_handler=guard.message,
                     **({"logging_callback": self._logs.receive} if self._logs is not None else {}),
                 ) as client:
                     negotiating = False
-                    self._guard.negotiating = False
+                    guard.negotiating = False
                     try:
                         yield client
                     finally:
-                        self._guard.closing = True
+                        guard.closing = True
                         teardown.deadline = current_time() + _CLEANUP_SECONDS
         if teardown.cancel_called:
             raise MCPClientError("MCP client cleanup timed out.", reason="cleanup_timeout")

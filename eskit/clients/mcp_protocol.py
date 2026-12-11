@@ -90,7 +90,7 @@ class ProtocolCapture:
             return rows, omissions
 
     def message(self, raw, *, outbound=False, channel="post", status=None, request_id=None,
-                tool_call=False, routing=None):
+                tool_call=False, routing=None, request_resume=False):
         if not self.budget.remaining:
             self.omit("budget_exhausted", known_message=outbound)
             return
@@ -158,7 +158,7 @@ class ProtocolCapture:
                     (type(rpc_id) is type(request_id) and rpc_id == request_id)))
                 ) else None,
             }
-            if kind == "response" and data["request_id"] is not None and rpc_id is not None and (
+            if not request_resume and kind == "response" and data["request_id"] is not None and rpc_id is not None and (
                 type(rpc_id) is not type(request_id) or rpc_id != request_id
             ):
                 data["request_id"] = None
@@ -186,6 +186,26 @@ class ProtocolCapture:
             return
         routing = {key: request.headers[key] for key in _ROUTING if key in request.headers}
         self.message(request.content, outbound=True, routing=routing)
+
+    def inbound_sdk(self, payload, context, *, tool_call=False):
+        if isinstance(payload, str):
+            if len(payload) > MAX_MESSAGE_BYTES:
+                self.omit("oversized")
+                return
+            try:
+                payload = payload.encode("utf-8")
+            except UnicodeError:
+                self.omit("invalid_json")
+                return
+
+        is_post = context.channel == "post"
+        request_resume = context.channel == "request_resume"
+        self.message(
+            payload, channel="post" if is_post else "session_stream",
+            status=context.http_status,
+            request_id=context.initiating_request_id if is_post or request_resume else None,
+            tool_call=is_post and tool_call, request_resume=request_resume,
+        )
 
     async def inbound(self, response):
         channel = "session_stream" if response.request.method == "GET" else "post"

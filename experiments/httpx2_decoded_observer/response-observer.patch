@@ -1,0 +1,66 @@
+--- a/src/httpx2/httpx2/_models.py
++++ b/src/httpx2/httpx2/_models.py
+@@ -891,6 +891,27 @@
+             self._content = b"".join(self.iter_bytes())
+         return self._content
+ 
++    _decoded_body_observer: Callable[[bytes], None] | None = None
++
++    def set_decoded_body_observer(self, observer: Callable[[bytes], None] | None) -> None:
++        """Observe chunks during the first decoded read, without reading here.
++
++        Register before consumption. Callbacks run inline and must not consume
++        or close this response. Cached replay and raw reads do not notify.
++        An ordinary callback exception disables observation for this response.
++        """
++        if self.is_stream_consumed or self.is_closed:
++            raise StreamConsumed()
++        self._decoded_body_observer = observer
++
++    def _observe_decoded_chunk(self, chunk: bytes) -> None:
++        observer = self._decoded_body_observer
++        if observer is not None:
++            try:
++                observer(chunk)
++            except Exception:
++                self._decoded_body_observer = None
++
+     def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
+         """
+         A byte-iterator over the decoded response content.
+@@ -907,11 +928,17 @@
+                 for raw_bytes in self.iter_raw():
+                     for decoded in decoder.decode(raw_bytes):
+                         for chunk in chunker.decode(decoded):
++                            if self._decoded_body_observer is not None:
++                                self._observe_decoded_chunk(chunk)
+                             yield chunk
+                 for decoded in decoder.flush():
+                     for chunk in chunker.decode(decoded):
++                        if self._decoded_body_observer is not None:
++                            self._observe_decoded_chunk(chunk)
+                         yield chunk  # pragma: no cover
+                 for chunk in chunker.flush():
++                    if self._decoded_body_observer is not None:
++                        self._observe_decoded_chunk(chunk)
+                     yield chunk
+ 
+     def iter_text(self, chunk_size: int | None = None) -> Iterator[str]:
+@@ -1024,11 +1051,17 @@
+                     self._num_bytes_downloaded += len(raw_stream_bytes)
+                     for decoded in decoder.decode(raw_stream_bytes):
+                         for chunk in chunker.decode(decoded):
++                            if self._decoded_body_observer is not None:
++                                self._observe_decoded_chunk(chunk)
+                             yield chunk
+                 for decoded in decoder.flush():
+                     for chunk in chunker.decode(decoded):
++                        if self._decoded_body_observer is not None:
++                            self._observe_decoded_chunk(chunk)
+                         yield chunk  # pragma: no cover
+                 for chunk in chunker.flush():
++                    if self._decoded_body_observer is not None:
++                        self._observe_decoded_chunk(chunk)
+                     yield chunk
+         finally:
+             if isinstance(stream, AsyncGenerator):

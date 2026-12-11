@@ -304,3 +304,172 @@ def test_unsupported_bodies_are_not_counted_as_messages_or_read():
     }
     assert diagnostics[1]["content_type"] == "text/html" and diagnostics[2]["content_type"] == "other"
     assert "synthetic-secret" not in repr(diagnostics) and "private" not in repr(diagnostics)
+
+
+@pytest.mark.parametrize("case", ["gzip_json", "gzip_sse", "extra", "malformed", "partial", "unsupported", "recovery"])
+def test_protocol_inbound_mechanism(tmp_path, monkeypatch, caplog, case):
+    import gzip
+    from inspect import signature
+
+    from eskit.clients import mcp_client
+
+    sdk_supported = "inbound_payload_observer" in signature(mcp_client.streamable_http_client).parameters
+
+    class InboundWire(ProtocolWire):
+        async def respond(self, request):
+            response = await super().respond(request)
+            if request.method != "POST" or json.loads(request.content)["method"] != "tools/call":
+                return response
+            if case in {"extra", "gzip_json", "gzip_sse"}:
+                message = response.json()
+                message["fixtureExtension"] = {"preserved": True}
+                data = json.dumps(message).encode()
+                headers = {"content-type": "application/json"}
+                if case == "gzip_sse":
+                    data = b'data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"fixture"}}\n\n' + b"data: " + data + b"\n\n"
+                    headers["content-type"] = "text/event-stream"
+                if case.startswith("gzip"):
+                    data = gzip.compress(data)
+                    headers["content-encoding"] = "gzip"
+            elif case == "malformed":
+                data, headers = b'{"bad":', {"content-type": "application/json"}
+            elif case == "unsupported":
+                data, headers = b"fixture", {"content-type": "text/plain"}
+            else:
+                data = b"id: fixture\nretry: 0\n\n" if case == "recovery" else b'data: {"partial":'
+                headers = {"content-type": "text/event-stream"}
+            return httpx2.Response(200, headers=headers, stream=Chunks(data[:7], data[7:]))
+
+    wire = InboundWire(True, False, "standard")
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    trace = tmp_path / "inbound.jsonl"
+    caplog.set_level("DEBUG", logger=mcp_client.__name__)
+    checked = []
+    guard_check = mcp_client.InvocationGuard.check
+
+    async def record_guard_method(self, request):
+        checked.append(request.method)
+        await guard_check(self, request)
+
+    monkeypatch.setattr(mcp_client.InvocationGuard, "check", record_guard_method)
+    with wire.manager(monkeypatch):
+        code = run_cli(path, "--trace", "--trace-path", str(trace), "--trace-protocol")
+    assert code == (0 if case in {"gzip_json", "gzip_sse", "extra"} else 1)
+    assert ("MCP inbound protocol observation: " + ("sdk" if sdk_supported else "http")) in caplog.messages
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    captured = [row["data"] for row in rows if row["type"] == "mcp.protocol.response"
+                and row["data"]["message"].get("fixtureExtension") is not None]
+    assert len(captured) == (1 if case == "extra" or (sdk_supported and case.startswith("gzip")) else 0)
+    if captured:
+        assert captured[0]["call_id"] is not None and captured[0]["request_id"] == 3
+    omissions = [row["data"] for row in rows if row["type"] == "mcp.protocol.capture_omitted"]
+    reasons = {reason for row in omissions for reason in row["reasons"]}
+    expected = {
+        "gzip_json": set() if sdk_supported else {"unsupported_content_encoding"},
+        "gzip_sse": set() if sdk_supported else {"unsupported_content_encoding"},
+        "malformed": {"invalid_json"},
+        "partial": set() if sdk_supported else {"incomplete"},
+        "unsupported": set() if sdk_supported else {"unsupported_content_type"},
+    }
+    assert reasons == expected.get(case, set())
+    if case == "recovery":
+        assert "GET" in checked
+        assert not any(method == "GET" for method, _ in wire.dispatched)
+    if case == "gzip_sse" and sdk_supported:
+        assert sum(row["type"] == "mcp.protocol.notification" and row["data"]["direction"] == "inbound"
+                   for row in rows) == 1
+
+
+def test_sdk_callback_scope_resume_and_failure(tmp_path, monkeypatch):
+    from contextvars import Context
+    from inspect import signature
+    from types import SimpleNamespace
+
+    from eskit.clients import mcp_client
+
+    original = mcp_client.streamable_http_client
+    has_observer = "inbound_payload_observer" in signature(original).parameters
+    callbacks = []
+
+    def factory(url, *, http_client, inbound_payload_observer=None):
+        callbacks.append(inbound_payload_observer)
+        options = {"inbound_payload_observer": inbound_payload_observer} if has_observer else {}
+        return original(url, http_client=http_client, **options)
+
+    monkeypatch.setattr(mcp_client, "streamable_http_client", factory)
+    original_capture = ProtocolCapture.inbound_sdk
+
+    def fail_once(self, payload, context, **kwargs):
+        if b"fixture-failure" in payload:
+            raise RuntimeError("fixture-failure")
+        return original_capture(self, payload, context, **kwargs)
+
+    monkeypatch.setattr(ProtocolCapture, "inbound_sdk", fail_once)
+
+    class ScopeWire(ProtocolWire):
+        async def respond(self, request):
+            result = await super().respond(request)
+            if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
+                req_id = json.loads(request.content)["id"]
+                post = SimpleNamespace(channel="post", initiating_request_id=req_id, http_status=200)
+                resume = SimpleNamespace(channel="request_resume", initiating_request_id=req_id, http_status=200)
+                stale_callback, callback = callbacks
+                stale_callback(b'{"jsonrpc":"2.0","id":3,"result":{},"fixture":"stale"}', post)
+                Context().run(callback, json.dumps({
+                    "jsonrpc": "2.0", "id": req_id, "result": {}, "fixture": "out-of-scope",
+                }).encode(), post)
+                callback(json.dumps({
+                    "jsonrpc": "2.0", "id": str(req_id), "result": {}, "fixture": "mismatch",
+                }).encode(), post)
+                callback(b'{"jsonrpc":"2.0","id":900,"result":{},"fixture":"resumed"}', resume)
+                callback(b"fixture-failure", post)
+            return result
+
+    wire = ScopeWire(True, False, "retry")
+    monkeypatch.setattr(mcp_client, "sleep", lambda _: None)
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    trace = tmp_path / "callback.jsonl"
+    with wire.manager(monkeypatch):
+        assert run_cli(path, "--trace", "--trace-path", str(trace), "--trace-protocol") == 0
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    responses = [row["data"] for row in rows if row["type"] == "mcp.protocol.response"]
+    fixtures = {data["message"]["fixture"]: data for data in responses if "fixture" in data["message"]}
+    assert "stale" not in fixtures
+    assert fixtures["out-of-scope"]["request_id"] == 3
+    assert fixtures["mismatch"]["request_id"] is None
+    assert all(data["call_id"] is None for data in fixtures.values())
+    assert fixtures["resumed"]["message"]["id"] == 900
+    assert fixtures["resumed"]["request_id"] == 3 and fixtures["resumed"]["channel"] == "session_stream"
+    assert sum(data["call_id"] is not None for data in responses) == int(has_observer)
+    assert any(row["type"] == "mcp.protocol.capture_omitted" and row["data"]["reasons"] == {"observer_failure": 1}
+               for row in rows)
+    assert "fixture-failure" not in trace.read_text()
+
+
+def test_sdk_text_uses_character_and_utf8_byte_limits(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mcp_protocol, "MAX_MESSAGE_BYTES", 4)
+    capture = ProtocolCapture(ProtocolBudget(), None)
+    context = SimpleNamespace(channel="post", initiating_request_id=3, http_status=200)
+    for payload in ("12345", "ééé", "\ud800"):
+        capture.inbound_sdk(payload, context)
+    rows, omitted = capture.drain(True)
+    assert rows == []
+    assert omitted["reasons"] == {"oversized": 2, "invalid_json": 1}
+    assert omitted["dropped_count"] == 0 and omitted["unquantified_observations"] == 3
+
+
+def test_protocol_server_request_has_no_call_attribution(tmp_path, monkeypatch):
+    wire = ProtocolWire(False, True, "server_request")
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    trace = tmp_path / "server-request.jsonl"
+    with wire.manager(monkeypatch):
+        assert run_cli(path, "--trace", "--trace-path", str(trace), "--trace-protocol") == 1
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    incoming = [row["data"] for row in rows if row["type"] == "mcp.protocol.request"
+                and row["data"]["direction"] == "inbound"]
+    assert len(incoming) == 1
+    assert incoming[0]["message"]["id"] == "server-fixture-1"
+    assert incoming[0]["call_id"] is None and incoming[0]["request_id"] is None
+    assert all(not payload or "method" in payload for _, payload in wire.dispatched)
