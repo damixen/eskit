@@ -28,6 +28,8 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
         "--trace-protocol", action="store_true",
         help="Include observed MCP messages, including log notifications, in the trace.",
     )
+    trace_options.add_argument("--trace-network", action="store_true",
+                               help="Include MCP HTTP exchange metadata in the trace.")
     for command, help_text in (
         ("list", "List servers from local configuration."),
         ("status", "Check connectivity and protocol negotiation."),
@@ -39,8 +41,9 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             command, help=help_text, description=help_text,
             parents=[] if command == "list" else [trace_options],
         )
-        parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False, trace_protocol=False)
+        parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False, trace_protocol=False, trace_network=False)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
+        parser.add_argument("-j", "--json", action="store_true", help="Output in JSON format.")
         if command == "list":
             parser.set_defaults(trace=False, trace_path=None)
         else:
@@ -55,10 +58,6 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             parser.add_argument("--show-logs", action="store_true", help="Display MCP server logs.")
             parser.add_argument("--trace-logs", action="store_true", help="Include MCP server logs in the trace.")
             parser.add_argument(
-                "--mcp-debug", dest="mcp_debug", action="store_true",
-                help="Write bounded MCP response diagnostics to stderr.",
-            )
-            parser.add_argument(
                 "--args", required=True,
                 help="JSON argument object. Shell history and process listings can expose values.",
             )
@@ -67,9 +66,6 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             )
             parser.add_argument(
                 "-d", "--debug", action="store_true", help="Enable debug logging"
-            )
-            parser.add_argument(
-                "-j", "--json", action="store_true", help="Output in JSON format"
             )
 
 
@@ -244,7 +240,7 @@ def _run_remote(
         disclosure_registry=policy_registry, disclosure_selections=selections, lifecycle=lifecycle, events=events,
         progress=args.progress,
     )
-    if args.mcp_debug and invocation.execution.diagnostic is not None:
+    if args.debug and invocation.execution.diagnostic is not None:
         from eskit.render.mcp import render_response_diagnostic
 
         _, error = _diagnostics(
@@ -282,6 +278,8 @@ def _prepare(args, policy_registry):
 
     if args.trace_protocol and not args.trace:
         return None, _failure("trace_required_for_protocol", "--trace-protocol requires --trace.")
+    if args.trace_network and not args.trace:
+        return None, _failure("trace_required_for_network", "--trace-network requires --trace.")
     if args.trace_logs and not args.trace:
         return None, _failure("trace_required_for_logs", "--trace-logs requires --trace.")
 
@@ -326,6 +324,7 @@ def _run(args, submitted, registry, servers, selections, *, disclosure, lifecycl
         with _suppress_sdk_details(), MCPClientManager(
             servers, events=events, call_id=call_id,
             **({"trace_protocol": True} if args.trace_protocol else {}),
+            **({"trace_network": True} if args.trace_network else {}),
             **({"collect_logs": True, "log_level": args.log_level}
                if args.show_logs or args.trace_logs or args.log_level is not None else {}),
         ) as manager:
@@ -403,12 +402,15 @@ def cmd_mcp(args, *, policy_registry=None, bus: EventBus | None = None) -> ExitC
         else:
             from eskit.events.generated import (
                 MCP_LOG_DROPPED, MCP_LOG_RECEIVED, MCP_PROTOCOL_CAPTURE_OMITTED,
+                MCP_NETWORK_ERROR, MCP_NETWORK_REQUEST, MCP_NETWORK_RESPONSE,
                 MCP_PROTOCOL_NOTIFICATION, MCP_PROTOCOL_REQUEST, MCP_PROTOCOL_RESPONSE,
             )
 
             excluded = set()
             if not args.trace_logs:
                 excluded.update((MCP_LOG_DROPPED, MCP_LOG_RECEIVED))
+            if not args.trace_network:
+                excluded.update((MCP_NETWORK_REQUEST, MCP_NETWORK_RESPONSE, MCP_NETWORK_ERROR))
             if not args.trace_protocol:
                 excluded.update((
                     MCP_PROTOCOL_REQUEST, MCP_PROTOCOL_RESPONSE, MCP_PROTOCOL_NOTIFICATION,

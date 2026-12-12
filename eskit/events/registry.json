@@ -497,6 +497,44 @@
                 "diagnostics": "list[dict] | None"
             },
             "keyword_only": true
+        },
+        "1041": {
+            "type": "mcp.network.request",
+            "description": "Observed HTTP request before transport handoff",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "exchange_id": "str",
+                "method": "str",
+                "url": "str | None",
+                "headers": "dict"
+            },
+            "keyword_only": true
+        },
+        "1042": {
+            "type": "mcp.network.response",
+            "description": "Observed HTTP response headers",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "exchange_id": "str",
+                "http_status": "int",
+                "headers": "dict",
+                "elapsed_ms": "int"
+            },
+            "keyword_only": true
+        },
+        "1043": {
+            "type": "mcp.network.error",
+            "description": "HTTP request error reaching an MCP client boundary",
+            "parameters": {
+                "server_id": "str",
+                "connection_id": "str",
+                "exchange_id": "str | None",
+                "error_type": "str",
+                "elapsed_ms": "int | None"
+            },
+            "keyword_only": true
         }
     }
 }

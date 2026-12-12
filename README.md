@@ -171,14 +171,39 @@ ESKit chooses one inbound observer per connection attempt. The stock MCP Python 
 
 HTTP capture can report unsupported encodings and incomplete bodies. The SDK observer reports omissions for payloads presented to capture and can observe gzip JSON and SSE through the SDK's decoder. Unsupported media and incomplete SSE frames may never reach that callback. Protocol tracing records JSON-RPC observations and does not provide an HTTP exchange log. Outbound observation remains after ESKit's request guard.
 
-The MCP CLI has no flag to enable general debug logging. `mcp call --debug` enables bounded response diagnostics. To see the selected observer during local development, enable the specific logger through Python while running the normal CLI entry point:
+Use `mcp call --debug` to enable general debug logging and bounded MCP response diagnostics when available. To see which inbound observer ESKit selected, run a traced call with debug logging enabled:
 
 ```bash
-python -c 'import logging; from eskit.cli import main; logging.getLogger("eskit.clients.mcp_client").setLevel(logging.DEBUG); raise SystemExit(main())' \
-  mcp status SERVER --config CONFIG.json --trace --trace-protocol --trace-path ./mcp-status.jsonl
+eskit mcp call SERVER TOOL --config CONFIG.json --args '{}' --debug \
+  --trace --trace-protocol --trace-path ./mcp-call.jsonl
 ```
 
 Look for `MCP inbound protocol observation: http` or `MCP inbound protocol observation: sdk` on stderr.
+
+### MCP HTTP network tracing
+
+`--trace-network` adds HTTP exchange metadata to an existing trace. It works on standalone MCP `status`, `tools`, `show` and `call`, and on MCP traffic during an AI session. Enable it independently of `--trace-protocol` or use both together.
+
+| Flag | Observation layer |
+|---|---|
+| `--trace` | Application and agent execution |
+| `--trace-logs` | Application logging where supported |
+| `--trace-protocol` | MCP JSON-RPC messages |
+| `--trace-network` | MCP HTTP exchange metadata |
+
+```bash
+eskit mcp status SERVER --config CONFIG.json --trace --trace-network --trace-path ./mcp-network.jsonl
+eskit mcp call SERVER TOOL --config CONFIG.json --args '{}' \
+  --trace --trace-network --trace-protocol --trace-path ./mcp-combined.jsonl
+```
+
+Network events capture the HTTP method, sanitized URL, selected headers, response status, and elapsed time to response headers. URLs omit credentials in the authority, query strings, and fragments. Existing trace disclosure policies also apply. Response and request bodies, stream completion, provider traffic and Elasticsearch traffic are outside this feature. Error events are best-effort when an HTTP request error reaches ESKit. An exchange may have only a request event if no response headers are observed or if the SDK handles the failure internally.
+
+#### Ordering in combined traces
+
+An event's `timestamp` records when ESKit creates the event. Its `sequence_id` records publication order. Network and protocol observations can be buffered and published independently, so the trace does not guarantee chronological order across layers. For example, the HTTP request and response records can appear before the corresponding MCP request and response records even though the underlying activities were interleaved.
+
+Use timestamps and sequence IDs to understand event creation and publication. They cannot, on their own, reconstruct the precise cross-layer timeline. Capturing source-level observation timestamps consistently across layers and supporting chronological reconstruction are deferred.
 
 ### Data disclosure policy
 

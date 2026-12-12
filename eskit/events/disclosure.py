@@ -122,7 +122,8 @@ class EventDisclosure:
             return None
 
     def disclose(self, event: Event, event_type: str, destination: DisclosureDestination) -> EventView:
-        return self._disclose(event.data, event.sources, event_type, destination, valid_envelope(event))
+        surface = "http_headers" if event_type in {"mcp.network.request", "mcp.network.response"} else "data"
+        return self._disclose(event.data, event.sources, event_type, destination, valid_envelope(event), surface)
 
     def disclose_payload(
         self, data: dict, sources: tuple[SourceRef, ...], destination: DisclosureDestination,

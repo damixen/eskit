@@ -49,6 +49,9 @@ MCP_PROTOCOL_REQUEST = 1037
 MCP_PROTOCOL_RESPONSE = 1038
 MCP_PROTOCOL_NOTIFICATION = 1039
 MCP_PROTOCOL_CAPTURE_OMITTED = 1040
+MCP_NETWORK_REQUEST = 1041
+MCP_NETWORK_RESPONSE = 1042
+MCP_NETWORK_ERROR = 1043
 
 class EventEmitter:
     def __init__(self, bus: EventBus | None = None, *, isolate_listener_errors: bool = False) -> None:
@@ -1014,6 +1017,76 @@ class EventEmitter:
                 "reasons": reasons,
                 "unquantified_observations": unquantified_observations,
                 "diagnostics": diagnostics,
+            },
+            sources=sources,
+        )
+
+    def mcp_network_request(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        exchange_id: str,
+        method: str,
+        url: str | None = None,
+        headers: dict,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_NETWORK_REQUEST,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "exchange_id": exchange_id,
+                "method": method,
+                "url": url,
+                "headers": headers,
+            },
+            sources=sources,
+        )
+
+    def mcp_network_response(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        exchange_id: str,
+        http_status: int,
+        headers: dict,
+        elapsed_ms: int,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_NETWORK_RESPONSE,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "exchange_id": exchange_id,
+                "http_status": http_status,
+                "headers": headers,
+                "elapsed_ms": elapsed_ms,
+            },
+            sources=sources,
+        )
+
+    def mcp_network_error(
+        self,
+        *,
+        server_id: str,
+        connection_id: str,
+        exchange_id: str | None = None,
+        error_type: str,
+        elapsed_ms: int | None = None,
+        sources: tuple[SourceRef, ...] = (),
+    ) -> None:
+        self._emit(
+            MCP_NETWORK_ERROR,
+            {
+                "server_id": server_id,
+                "connection_id": connection_id,
+                "exchange_id": exchange_id,
+                "error_type": error_type,
+                "elapsed_ms": elapsed_ms,
             },
             sources=sources,
         )

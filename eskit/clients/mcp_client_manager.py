@@ -27,12 +27,15 @@ class MCPClientManager:
     def __init__(
         self, servers: Mapping[str, MCPServerConfig], *, events: EventEmitter | None = None, call_id: str | None = None,
         collect_logs: bool = False, log_level: str | None = None, trace_protocol: bool = False,
+        trace_network: bool = False,
     ):
         self._events = events if events is not None else EventEmitter()
         self._call_id = call_id
         self._observation_options = {"collect_logs": True, "log_level": log_level} if collect_logs or log_level else {}
         if trace_protocol:
             self._observation_options["protocol_budget"] = ProtocolBudget()
+        if trace_network:
+            self._observation_options["trace_network"] = True
         self._servers = servers
         self._clients: dict[str, MCPClient] = {}
         self._portal = None

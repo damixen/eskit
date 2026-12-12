@@ -60,6 +60,9 @@ def test_registry_generation_preserves_existing_ids():
         1038: "mcp.protocol.response",
         1039: "mcp.protocol.notification",
         1040: "mcp.protocol.capture_omitted",
+        1041: "mcp.network.request",
+        1042: "mcp.network.response",
+        1043: "mcp.network.error",
     }
     generated = Path(__file__).resolve().parents[1] / "events" / "generated.py"
     assert generated.read_text() == generate(registry)
@@ -76,7 +79,7 @@ def test_non_call_command_does_not_publish_tool_events(tmp_path, capsys):
     assert received == []
 
 
-@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1041)])
+@pytest.mark.parametrize("event_id", [*range(1017, 1024), *range(1025, 1044)])
 def test_generated_signatures_and_payloads_match_explicit_registry_fields(event_id):
     definition = load_registry()["events"][str(event_id)]
     fields = definition["parameters"]

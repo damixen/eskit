@@ -1268,6 +1268,11 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
     from eskit.ai.context import ActivationStatus, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
     policies = policy_registry if policy_registry is not None else PolicyRegistry()
     try:
+        trace_network = getattr(args, "trace_network", False)
+        trace_protocol = getattr(args, "trace_protocol", False)
+        if not args.trace and (trace_network or trace_protocol):
+            flag = "--trace-network" if trace_network else "--trace-protocol"
+            raise ConfigError(f"{flag} requires --trace.")
         app_context = load_command_context(args, policy_registry=policies)
         mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS, policy_registry=policies)
         selections = data_policy_selections(app_context.config, policies)
@@ -1312,7 +1317,11 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
         from eskit.ai.mcp_context import MCPContextLoader
         from eskit.clients.mcp_client_manager import MCPClientManager
 
-        manager_scope = MCPClientManager(mcp_servers, events=events)
+        manager_scope = MCPClientManager(
+            mcp_servers, events=events,
+            **({"trace_network": True} if trace_network else {}),
+            **({"trace_protocol": True} if trace_protocol else {}),
+        )
 
     try:
         with manager_scope as manager:
@@ -2256,6 +2265,8 @@ def build_parser(*, ai_dispatch=False):
         help="Enable AI tracing to write out ai events to a file. Default path is auto generated in .eskit/traces.",
     )
     ai_parser.add_argument("--trace-path", help="Enable AI trace file path.")
+    ai_parser.add_argument("--trace-network", action="store_true", help="Include MCP HTTP exchange metadata in the trace.")
+    ai_parser.add_argument("--trace-protocol", action="store_true", help="Include observed MCP messages in the trace.")
     from eskit.ai.context import NATIVE_CONTEXTS
 
     ai_parser.add_argument(

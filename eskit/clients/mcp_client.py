@@ -20,6 +20,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
+from eskit.clients.http_observation import HTTPObservation
 from eskit.clients.mcp_invocation import InvocationGuard, InvocationOutcome, _MODERN_VERSION
 from eskit.clients.mcp_log import LogCollector
 from eskit.clients.mcp_protocol import ProtocolBudget, ProtocolCapture
@@ -110,11 +111,14 @@ class MCPClient:
         collect_logs: bool = False,
         log_level: str | None = None,
         protocol_budget: ProtocolBudget | None = None,
+        trace_network: bool = False,
     ):
         self._url = url
         self._server_id = server_id
         self._collect_logs = collect_logs or log_level is not None
         self._log_level = log_level
+        self._trace_network = trace_network
+        self._network = None
         self._protocol_budget = protocol_budget
         self._protocol = None
         self._logs = None
@@ -193,6 +197,10 @@ class MCPClient:
                 hooks["response"].append(observe_body)
                 logger.debug("MCP inbound protocol observation: http")
 
+        if (network := self._network) is not None:
+            hooks["request"].append(network.request)
+            hooks["response"].append(network.response)
+
         # Enter outside the SDK's task groups so the deadline can cancel teardown.
         with CancelScope() as teardown:
             async with httpx2.AsyncClient(
@@ -246,6 +254,7 @@ class MCPClient:
                 return self
             for attempts in (1, 2):
                 self._connection_id = uuid4().hex
+                self._network = HTTPObservation() if self._trace_network else None
                 self._logs = LogCollector(monotonic()) if self._collect_logs else None
                 self._protocol = (ProtocolCapture(self._protocol_budget, call_id)
                                   if self._protocol_budget is not None else None)
@@ -299,6 +308,8 @@ class MCPClient:
                 portal = stack.enter_context(start_blocking_portal(backend="asyncio"))
             client = stack.enter_context(portal.wrap_async_context_manager(self._session(handshake_status)))
         except BaseException as primary:
+            if isinstance(primary, Exception):
+                self._observe_network_error(primary)
             cleanup_failed = False
             try:
                 # An owned portal cancels unfinished tasks on exceptional exit.
@@ -376,7 +387,34 @@ class MCPClient:
             finally:
                 self._logs = None
 
+    def _observe_network_error(self, error):
+        if self._network is not None:
+            for item in _exception_tree(error):
+                if isinstance(item, httpx2.RequestError):
+                    self._network.error(item)
+                    break
+
+    def _drain_network(self):
+        if self._network is None or self._server_id is None:
+            return
+        identity = {
+            "server_id": self._server_id, "connection_id": self._connection_id,
+            "sources": (SourceRef(SourceKind.MCP_SERVER, self._server_id),),
+        }
+        handlers = {
+            "request": self._events.mcp_network_request,
+            "response": self._events.mcp_network_response,
+            "error": self._events.mcp_network_error,
+        }
+        for kind, data in self._network.drain():
+            try:
+                handlers[kind](**identity, **data)
+            except Exception:
+                # Trace sinks must not change the outcome of the HTTP exchange.
+                pass
+
     def _drain_observations(self, boundary, *, primary=None):
+        self._drain_network()
         self._drain_logs(boundary, primary=primary)
         if self._protocol is None or self._server_id is None:
             return
@@ -404,6 +442,8 @@ class MCPClient:
         try:
             self._finish_logs(primary)
         finally:
+            self._drain_network()
+            self._network = None
             if self._protocol is not None:
                 self._protocol.close()
                 try:
@@ -417,7 +457,13 @@ class MCPClient:
         if self._logs is not None or self._protocol is not None:
             progress_options.setdefault("invalidate", self.close)
             progress_options.update(drain_observations=self._drain_observations, log_level=self._log_level)
-        return self._guard.invoke_blocking(self._portal, self._client, authorization, **progress_options)
+        try:
+            return self._guard.invoke_blocking(self._portal, self._client, authorization, **progress_options)
+        except Exception as error:
+            self._observe_network_error(error)
+            raise
+        finally:
+            self._drain_network()
 
     def _call(self, operation, call):
         if self._client is None:
@@ -427,6 +473,7 @@ class MCPClient:
         except TimeoutError:
             reason = "listing_timeout" if operation == "tool discovery" else "request_timeout"
         except Exception as error:
+            self._observe_network_error(error)
             if any(
                 isinstance(item, (AssertionError, AttributeError, NameError, TypeError))
                 for item in _exception_tree(error)
@@ -443,7 +490,8 @@ class MCPClient:
         try:
             try:
                 stack.close()
-            except Exception:
+            except Exception as error:
+                self._observe_network_error(error)
                 raise MCPClientError("MCP client cleanup failed.") from None
         finally:
             self._finish_observations(sys.exception())
