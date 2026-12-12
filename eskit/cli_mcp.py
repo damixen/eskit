@@ -41,7 +41,6 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
         )
         parser.set_defaults(function=cmd_mcp, progress=False, log_level=None, show_logs=False, trace_logs=False, trace_protocol=False)
         parser.add_argument("-c", "--config", default=default_config, help="ESKit configuration file.")
-        parser.add_argument("-j", "--json", action="store_true", help="Write one JSON result to stdout.")
         if command == "list":
             parser.set_defaults(trace=False, trace_path=None)
         else:
@@ -56,12 +55,21 @@ def add_mcp_commands(subparsers, *, default_config: str) -> None:
             parser.add_argument("--show-logs", action="store_true", help="Display MCP server logs.")
             parser.add_argument("--trace-logs", action="store_true", help="Include MCP server logs in the trace.")
             parser.add_argument(
-                "-d", "--debug", dest="mcp_debug", action="store_true",
+                "--mcp-debug", dest="mcp_debug", action="store_true",
                 help="Write bounded MCP response diagnostics to stderr.",
             )
             parser.add_argument(
                 "--args", required=True,
                 help="JSON argument object. Shell history and process listings can expose values.",
+            )
+            parser.add_argument(
+                "-v", "--verbose", action="store_true", help="Enable verbose logging"
+            )
+            parser.add_argument(
+                "-d", "--debug", action="store_true", help="Enable debug logging"
+            )
+            parser.add_argument(
+                "-j", "--json", action="store_true", help="Output in JSON format"
             )
 
 

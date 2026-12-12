@@ -7,9 +7,12 @@ dependencies = [
     "anthropic",
     "python-dotenv",
     "ollama",
-    "mcp>=2.3,<3",
+    "mcp @ git+https://github.com/damixen/mcp-python-sdk.git@d344a7e7ae2785ec3b3d1fe850cfeca0fc771cf1",
+    "mcp-types @ git+https://github.com/damixen/mcp-python-sdk.git@d344a7e7ae2785ec3b3d1fe850cfeca0fc771cf1#subdirectory=src/mcp-types",
     "httpx2>=2.10,<3",
-    "anyio>=4.9,<5"
+    "anyio>=4.9,<5",
+    "jsonschema>=4.20,<5",
+    "referencing>=0.28.4,<1"
 ]
 
 [project.scripts]
