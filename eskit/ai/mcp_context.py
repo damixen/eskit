@@ -7,6 +7,7 @@ from typing import cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
+from mcp.types import Tool
 
 from eskit.ai.context import (
     MCP_TOOL_PREFIX,
@@ -19,12 +20,48 @@ from eskit.ai.context import (
 from eskit.ai.tool import ToolDefinition
 from eskit.clients.mcp_client import MCPClientError
 from eskit.clients.mcp_client_manager import MCPClientManager
-from eskit.clients.mcp_discovery import discover_mcp_tools
+from eskit.clients.mcp_discovery import MCPDiscoveryResult, discover_mcp_tools
 from eskit.config.types import MCPServerConfig
 from eskit.events.generated import EventEmitter
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def convert_mcp_tool(tool: Tool, name: str) -> ToolDefinition:
+    """Convert a discovered definition using the caller's registration name."""
+    try:
+        if tool.input_schema.get("type") != "object":
+            raise SchemaError("Expected an object schema.")
+        Draft202012Validator.check_schema(tool.input_schema)
+    except SchemaError:
+        raise ContextPreparationError(
+            "invalid_tool_schema", "A selected MCP tool has an invalid input schema."
+        ) from None
+    return ToolDefinition(name, tool.description or "", deepcopy(tool.input_schema))
+
+
+def register_mcp_catalog(
+    candidate: ExternalContextBuildResult, server_id: str, discovered: MCPDiscoveryResult,
+) -> None:
+    """Add a supplied discovery snapshot to a detached registration candidate."""
+    tools: list[ToolDefinition] = []
+    bindings: dict[str, MCPToolBinding] = {}
+    for tool in discovered.tools:
+        name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
+        if not tool.name or not _TOOL_NAME.fullmatch(name):
+            raise ContextPreparationError(
+                "invalid_tool_name", "A selected MCP tool has an unsupported generated name."
+            )
+        if name in candidate.bindings or name in bindings:
+            raise ContextPreparationError("duplicate_tool", "Duplicate generated MCP tool name.")
+        tools.append(convert_mcp_tool(tool, name))
+        bindings[name] = MCPToolBinding(server_id, tool.name, discovered.registration)
+
+    originals = deepcopy(discovered.tools)
+    candidate.tools.extend(tools)
+    candidate.bindings.update(bindings)
+    candidate.original_tools[server_id] = originals
 
 
 class MCPContextLoader:
@@ -79,26 +116,7 @@ class MCPContextLoader:
             raise ContextPreparationError(failure.reason, str(failure)) from None
 
         result = self.build()
-        for tool in discovered.tools:
-            name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
-            if not tool.name or not _TOOL_NAME.fullmatch(name):
-                raise ContextPreparationError(
-                    "invalid_tool_name", "A selected MCP tool has an unsupported generated name."
-                )
-            if name in result.bindings:
-                raise ContextPreparationError("duplicate_tool", "Duplicate generated MCP tool name.")
-            try:
-                if tool.input_schema.get("type") != "object":
-                    raise SchemaError("Expected an object schema.")
-                Draft202012Validator.check_schema(tool.input_schema)
-            except SchemaError:
-                raise ContextPreparationError(
-                    "invalid_tool_schema", "A selected MCP tool has an invalid input schema."
-                ) from None
-            result.tools.append(ToolDefinition(name, tool.description or "", deepcopy(tool.input_schema)))
-            result.bindings[name] = MCPToolBinding(server_id, tool.name, discovered.registration)
-
-        result.original_tools[server_id] = deepcopy(discovered.tools)
+        register_mcp_catalog(result, server_id, discovered)
         result.overview[server_id]["metadata"]["context_level"] = "active"
         return PreparedContext(context, result, self.active_contexts | {context})
 

@@ -20,6 +20,7 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 | MCP-002 | MCP integration | Extended server health diagnostics | Enhancement | Needs Investigation |
 | MCP-003 | MCP integration | Bounded invocation retries | Design | Needs Investigation |
 | MCP-004 | MCP integration | Application-level cancellation | Design | Deferred |
+| MCP-005 | MCP integration | Provider schema fidelity for discovered tools | Limitation | Deferred |
 | SDK-001 | MCP SDK maintenance | Local SDK synchronization and compatibility | Investigation | Needs Investigation |
 | AI-001 | AI agent harness | Optional planning and agent state | Investigation | Needs Investigation |
 | AI-002 | AI agent harness | Trace-based agent and model evaluation | Investigation | Needs Investigation |
@@ -49,6 +50,7 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 - **MCP-002 — Extended server health diagnostics.** MCP status, connection, retry and cleanup already provide baseline signals. Identify operator questions those signals cannot answer before adding health probes, health history, or more granular failure classification. Avoid implying active periodic checks already exist. Related: 0055, 0058, 0099.
 - **MCP-003 — Bounded invocation retries.** Connection retries already exist. The invocation guard permits one tool request per authorization and uncertain execution can have remote effects. Investigate repeat authorization, bounded attempts, operator consent, idempotency evidence and behavior after ambiguous outcomes. Connection reuse or request resumption is a separate concern. Related: [MCP client][client], [Invocation guard][guard], 0036, 0094.
 - **MCP-004 — Application-level cancellation.** Current interruption and transport cleanup handle the synchronous invocation boundary. A user-visible job cancellation lifecycle was deferred. Revisit with job ownership and the limits of remote cancellation and effect guarantees. Related: 0061,0061, 0094.
+- **MCP-005 — Provider schema fidelity for discovered tools.** The Anthropic and Ollama adapters currently remove literal `description: null` entries inside schema values such as `const`, which can change which inputs validate. Before exposing affected definitions to a live model, preserve those literals in serialization or reject schemas that cannot be represented faithfully. Retain the original discovered schema for execution validation. Related: 0101, 0102, SEC-003.
 
 ## MCP SDK maintenance
 
@@ -93,3 +95,5 @@ Numbered handovers and findings below live in the external ESKit updates folder.
 - 0097 — `0097-httpx2-maintainer-tracing-hook-findings.md`
 - 0098 — `0098-phase-1c5e-basic-network-observability-implementation.md`
 - 0099 — `0099-phase-1c5e-basic-network-observability-findings.md`
+- 0101 — `0101-phase-1c6a-mcp-tool-exposure-and-registration-plan.md`
+- 0102 — `0102-phase-1c6a-mcp-tool-exposure-and-registration-findings.md`
