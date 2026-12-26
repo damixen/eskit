@@ -2,6 +2,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import re
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 from eskit.ai.tool import (
@@ -45,6 +46,7 @@ NATIVE_CONTEXTS = frozenset(
 )
 
 MCP_TOOL_PREFIX = "mcp__"
+_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MCP_ACTIVATION_UNAVAILABLE = "MCP context activation is unavailable to the model in this version."
 _MAX_ACTIVATION_ATTEMPTS = 3
 
@@ -70,6 +72,15 @@ class ContextPreparationError(ValueError):
     def __init__(self, reason: str, message: str):
         super().__init__(message)
         self.reason = reason
+
+
+def registered_mcp_tool_name(server_id: str, remote_name: str) -> str:
+    name = f"{MCP_TOOL_PREFIX}{server_id}__{remote_name}"
+    if not remote_name or not _MCP_TOOL_NAME.fullmatch(name):
+        raise ContextPreparationError(
+            "invalid_tool_name", "A selected MCP tool has an unsupported generated name."
+        )
+    return name
 
 
 @dataclass(frozen=True)
@@ -256,16 +267,28 @@ class ContextToolBuilder:
                 raise ContextPreparationError("overview_collision", f"Duplicate external overview entries: {names}.")
             overview.update(external.overview)
             tools.extend(external.tools)
-            mcp_names = {tool.name for tool in external.tools if tool.name.startswith(MCP_TOOL_PREFIX)}
-            expected_bindings = {}
+            mcp_tools = {tool.name: tool for tool in external.tools if tool.name.startswith(MCP_TOOL_PREFIX)}
+            expected_names = set()
             for server_id, originals in external.original_tools.items():
+                registration = None
                 for tool in originals:
-                    name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
+                    name = registered_mcp_tool_name(server_id, tool.name)
                     if name in definitions:
                         raise ContextPreparationError("duplicate_tool", "Duplicate MCP tool name.")
-                    expected_bindings[name] = MCPToolBinding(server_id, tool.name)
+                    binding = external.bindings.get(name)
+                    canonical = mcp_tools.get(name)
+                    if (
+                        binding is None or binding.server_id != server_id or binding.remote_tool_name != tool.name
+                        or binding.registration is None
+                        or (registration is not None and binding.registration != registration)
+                        or canonical is None or canonical.input_schema != tool.input_schema
+                        or canonical.description != (tool.description or "")
+                    ):
+                        raise ContextPreparationError("invalid_bindings", "MCP definitions and bindings do not match.")
+                    registration = binding.registration
+                    expected_names.add(name)
                     definitions[name] = tool
-            if mcp_names != external.bindings.keys() or external.bindings != expected_bindings:
+            if mcp_tools.keys() != expected_names or external.bindings.keys() != expected_names:
                 raise ContextPreparationError("invalid_bindings", "MCP definitions and bindings do not match.")
             if bindings.keys() & external.bindings.keys():
                 raise ContextPreparationError("duplicate_tool", "Duplicate MCP tool name.")

@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from copy import deepcopy
-import re
 from typing import cast
 
 from jsonschema import Draft202012Validator
@@ -10,12 +9,12 @@ from jsonschema.exceptions import SchemaError
 from mcp.types import Tool
 
 from eskit.ai.context import (
-    MCP_TOOL_PREFIX,
     ContextBuildResult,
     ContextPreparationError,
     ExternalContextBuildResult,
     MCPToolBinding,
     PreparedContext,
+    registered_mcp_tool_name,
 )
 from eskit.ai.tool import ToolDefinition
 from eskit.clients.mcp_client import MCPClientError
@@ -23,9 +22,6 @@ from eskit.clients.mcp_client_manager import MCPClientManager
 from eskit.clients.mcp_discovery import MCPDiscoveryResult, discover_mcp_tools
 from eskit.config.types import MCPServerConfig
 from eskit.events.generated import EventEmitter
-
-
-_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def convert_mcp_tool(tool: Tool, name: str) -> ToolDefinition:
@@ -45,14 +41,12 @@ def register_mcp_catalog(
     candidate: ExternalContextBuildResult, server_id: str, discovered: MCPDiscoveryResult,
 ) -> None:
     """Add a supplied discovery snapshot to a detached registration candidate."""
+    if server_id in candidate.original_tools:
+        raise ContextPreparationError("duplicate_tool", "An MCP catalog is already registered for this server.")
     tools: list[ToolDefinition] = []
     bindings: dict[str, MCPToolBinding] = {}
     for tool in discovered.tools:
-        name = f"{MCP_TOOL_PREFIX}{server_id}__{tool.name}"
-        if not tool.name or not _TOOL_NAME.fullmatch(name):
-            raise ContextPreparationError(
-                "invalid_tool_name", "A selected MCP tool has an unsupported generated name."
-            )
+        name = registered_mcp_tool_name(server_id, tool.name)
         if name in candidate.bindings or name in bindings:
             raise ContextPreparationError("duplicate_tool", "Duplicate generated MCP tool name.")
         tools.append(convert_mcp_tool(tool, name))

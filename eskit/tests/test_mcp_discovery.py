@@ -77,6 +77,7 @@ def test_discovery_stops_without_extra_requests(
         ([page("a", cursor="repeat"), page("b", cursor="repeat")], 100, "repeated_cursor"),
         ([page("a", cursor="next")], 1, "page_limit"),
         ([page("a", "a")], 100, "duplicate_remote_tool"),
+        ([page("a", cursor="next"), page("a")], 100, "duplicate_remote_tool"),
         ([page("a", cursor="next"), MCPClientError("Page failed.", reason="discovery_failed")],
          100, "discovery_failed"),
     ],

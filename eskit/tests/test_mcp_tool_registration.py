@@ -128,3 +128,75 @@ def test_existing_provider_cleaner_changes_null_description_inside_const(seriali
     assert Draft202012Validator(canonical.input_schema).is_valid({"item": literal})
     assert not Draft202012Validator(provider_schema).is_valid({"item": literal})
     assert canonical.input_schema == original.input_schema
+
+
+def test_same_remote_name_is_distinct_and_catalog_cannot_be_replaced():
+    candidate = ExternalContextBuildResult([], {})
+    original = Tool(name="echo", input_schema={"type": "object"})
+    register_mcp_catalog(candidate, "first", catalog(original))
+    register_mcp_catalog(candidate, "second", catalog(original))
+    before = deepcopy(candidate)
+    assert {tool.name for tool in candidate.tools} == {"mcp__first__echo", "mcp__second__echo"}
+    assert candidate.bindings["mcp__first__echo"].server_id == "first"
+    assert candidate.bindings["mcp__second__echo"].server_id == "second"
+    with pytest.raises(ContextPreparationError, match="already registered"):
+        register_mcp_catalog(candidate, "first", catalog(Tool(name="new", input_schema={"type": "object"})))
+    assert candidate == before
+
+
+@pytest.mark.parametrize("corruption", ["alias", "binding", "schema", "token", "missing_token", "native"])
+def test_compiler_rejects_inconsistent_mcp_candidate(monkeypatch, corruption):
+    from dataclasses import replace
+
+    original = Tool(name="echo", input_schema={"type": "object"})
+    other = Tool(name="other", input_schema={"type": "object"})
+    loader = MCPContextLoader({"fixture": {"context": "telemetry", "description": "Fixture."}}, Mock())
+    monkeypatch.setattr("eskit.ai.mcp_context.discover_mcp_tools", lambda *a, **kw: catalog(original, other))
+    prepare = loader.prepare_context
+
+    def corrupt(context):
+        prepared = prepare(context)
+        candidate = prepared.build_result
+        if corruption == "alias":
+            candidate.tools[0].name = "mcp__fixture__different"
+        elif corruption == "binding":
+            candidate.bindings[ALIAS] = replace(candidate.bindings[ALIAS], remote_tool_name="different")
+        elif corruption == "schema":
+            candidate.tools[0].input_schema["required"] = ["new"]
+        else:
+            token = None if corruption == "missing_token" else CatalogToken("other", 9)
+            other_alias = "mcp__fixture__other"
+            candidate.bindings[other_alias] = replace(candidate.bindings[other_alias], registration=token)
+        return prepared
+
+    native = NativeContextLoader({"commands": {}})
+    builder = ContextToolBuilder(native, [loader])
+    before = builder.get_context()
+    if corruption == "native":
+        native_build = native.build
+
+        def use_reserved_alias():
+            result = native_build()
+            result.tools.append(convert_mcp_tool(original, ALIAS))
+            return result
+
+        monkeypatch.setattr(native, "build", use_reserved_alias)
+    else:
+        monkeypatch.setattr(loader, "prepare_context", corrupt)
+    outcome = builder.add_context("telemetry")
+    assert outcome.reason == ("reserved_namespace" if corruption == "native" else "invalid_bindings")
+    assert builder.get_context() is before and not loader.active_contexts
+
+
+def test_registered_alias_preserves_exact_64_character_boundary():
+    from eskit.ai.context import registered_mcp_tool_name
+
+    prefix = "mcp__foo__"
+    name = "a" * (64 - len(prefix))
+    alias = registered_mcp_tool_name("foo", name)
+    assert alias == prefix + name
+    definition = convert_mcp_tool(Tool(name=name, input_schema={"type": "object"}), alias)
+    assert to_anthropic_tools([definition])[0]["name"] == alias
+    assert to_ollama_tools([definition])[0]["function"]["name"] == alias
+    with pytest.raises(ContextPreparationError, match="unsupported generated name"):
+        registered_mcp_tool_name("foo", name + "a")

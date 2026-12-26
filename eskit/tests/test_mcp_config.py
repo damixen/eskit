@@ -11,7 +11,7 @@ from eskit.ai.mcp_context import MCPContextLoader
 from eskit.ai.response import ToolCall
 from eskit.cli import ExitCode, build_parser, describe_parser, execute_command
 from eskit.error import ConfigError
-from eskit.utils.config import parse_mcp_servers
+from eskit.utils.config import load_config, parse_mcp_servers
 
 
 SERVER = {
@@ -213,3 +213,20 @@ def test_mcp_confirmation_settings_preserve_exact_names_and_copy_lists(policy, f
     assert server[field] == names
     assert server[field] is not names
     assert server["filter"] == {"include": []}
+
+
+@pytest.mark.parametrize("raw, message", [
+    ('{"mcp_servers":{"duplicate":{},"duplicate":{}}}', "duplicate server IDs"),
+    ('{"mcp_servers":{},"mcp_servers":{}}', "duplicate mcp_servers sections"),
+])
+def test_config_rejects_duplicate_mcp_keys(tmp_path, raw, message):
+    path = tmp_path / "config.json"
+    path.write_text(raw)
+    with pytest.raises(ConfigError, match=message):
+        load_config(path)
+
+
+def test_duplicate_mcp_checks_are_scoped_to_configuration_boundary(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"other":{"mcp_servers":1,"mcp_servers":2},"mcp_servers":{}}')
+    assert load_config(path) == {"other": {"mcp_servers": 2}, "mcp_servers": {}}

@@ -624,3 +624,23 @@ def test_mcp_observer_uses_registered_server_provenance_for_trace(sdk, tmp_path,
     assert all(record["data"] == {"outcome": "fixture"} for record in accepted)
     aggregate = next(record for record in records if record["type"] == "mcp.cleanup_completed")
     assert aggregate["data"] == {"outcome": "fixture"}
+
+
+def test_manager_owns_detached_server_configuration(sdk):
+    config = {"a": server("a", headers={"Auth": "initial"}, filter={"include": ["original"]})}
+    with MCPClientManager(config) as manager:
+        first = manager.connect("a")
+        config["a"]["url"] = "https://replacement.example"
+        config["a"]["headers"]["Auth"] = "replacement"
+        config["a"]["filter"]["include"].append("replacement")
+        config["new"] = server("new")
+
+        assert manager.connect("a") is first
+        with pytest.raises(MCPClientError, match="Unknown MCP server"):
+            manager.connect("new")
+        manager.disconnect("a")
+        assert manager.connect("a") is not first
+        assert sdk.headers[-1] == {"Auth": "initial"}
+        assert ("client-close", "https://replacement.example") not in sdk.events
+        assert manager._server("a")["url"] == "https://a.example"
+        assert manager._server("a")["filter"]["include"] == ["original"]

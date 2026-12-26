@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import ExitStack
+from copy import deepcopy
 import os
 import re
 
@@ -36,7 +37,7 @@ class MCPClientManager:
             self._observation_options["protocol_budget"] = ProtocolBudget()
         if trace_network:
             self._observation_options["trace_network"] = True
-        self._servers = servers
+        self._servers = deepcopy(dict(servers))
         self._clients: dict[str, MCPClient] = {}
         self._portal = None
         self._runtime = ExitStack()

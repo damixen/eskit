@@ -77,8 +77,28 @@ def data_policy_selections(config: Config, registry: PolicyRegistry) -> dict[Sou
 
 
 def load_config(path, *, policy_registry: PolicyRegistry | None = None) -> Config:
+    duplicates = []
+
+    def decode_object(pairs):
+        obj = {}
+        repeated = set()
+        for key, value in pairs:
+            if key in obj:
+                repeated.add(key)
+            obj[key] = value
+        if repeated:
+            duplicates.append((obj, repeated))
+        return obj
+
     with open(path, "r", encoding="utf-8") as f:
-        config = json.load(f)
+        config = json.load(f, object_pairs_hook=decode_object)
+    if isinstance(config, dict):
+        servers = config.get("mcp_servers")
+        for obj, repeated in duplicates:
+            if obj is config and "mcp_servers" in repeated:
+                raise ConfigError("Configuration contains duplicate mcp_servers sections.")
+            if obj is servers:
+                raise ConfigError("mcp_servers contains duplicate server IDs.")
     data_policy_selections(config, policy_registry if policy_registry is not None else PolicyRegistry())
     return config
 
