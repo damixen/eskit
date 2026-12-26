@@ -61,8 +61,8 @@ Before executing a command or providing its syntax:
 - Do not ask the user for permission to load a context.
 - After loading the context, continue the original request.
 - Do not treat loading a context as completing the request.
-- Only report a command as unavailable if its required context
-  is not among the available contexts.
+- Report unavailable commands when activation fails or the requested
+  command is absent from the current tool interface after activation.
 
 The overview can be used to identify the relevant command context,
 but not to construct command syntax.
@@ -211,7 +211,8 @@ def ask(
         ),
         (
             ("ESKit command description:", command_description),
-            ("External capability overview:", external_overview or None),
+            ("Additional available contexts:", external_overview or None),
+            ("Startup context activation:", options.get("startup_context_activation")),
         ),
         json_indent=2,
     )

@@ -73,6 +73,7 @@ def sdk(monkeypatch):
 
         async def list_tools(self, *, cursor=None):
             assert self.loop is asyncio.get_running_loop()
+            state.events.append(("list-tools", self.url))
             if state.barriers.get("request"):
                 raise RuntimeError(SECRET)
             return TOOLS
@@ -489,7 +490,8 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
         return
 
     assert not sdk.portal_threads[0].is_alive()
-    assert types[:3] == [
+    assert types[:5] == [
+        "ai.context_activation_started", "ai.context_activation_completed",
         "ai.context_activation_started", "mcp.tool_discovery_started", "mcp.connection_started",
     ]
     assert "mcp.cleanup_completed" in types
@@ -644,3 +646,161 @@ def test_manager_owns_detached_server_configuration(sdk):
         assert ("client-close", "https://replacement.example") not in sdk.events
         assert manager._server("a")["url"] == "https://a.example"
         assert manager._server("a")["filter"]["include"] == ["original"]
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_activation_failure_releases_only_new_connection(sdk, monkeypatch, cleanup_fails):
+    from eskit.ai.context import ActivationStatus, ContextToolBuilder, NativeContextLoader
+    from eskit.ai.mcp_context import MCPContextLoader
+
+    servers = {name: server(name) for name in ("a", "b", "c")}
+    with MCPClientManager(servers) as manager:
+        a = manager.connect("a")
+        c = manager.connect("c")
+        builder = ContextToolBuilder(NativeContextLoader({"commands": {}}), [MCPContextLoader(servers, manager)])
+        assert builder.add_context("a").status is ActivationStatus.LOADED
+        active = builder.get_context()
+        original_compile = builder._compile
+
+        def reject_candidate(*args):
+            from eskit.ai.context import ContextPreparationError
+
+            if args[1].context_id in {"b", "c"}:
+                raise ContextPreparationError("invalid_bindings", "Fixture compilation rejected the candidate.")
+            return original_compile(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(builder, "_compile", reject_candidate)
+            if cleanup_fails:
+                patch.setitem(sdk.barriers, "cleanup", "https://b.example")
+            rejected = builder.add_context("b")
+            assert rejected.status is ActivationStatus.FAILED
+            assert rejected.reason == "invalid_bindings"
+            assert rejected.cleanup_failed is cleanup_fails
+            assert builder.add_context("c").status is ActivationStatus.FAILED
+            assert builder.get_context() is active
+            assert manager.registered_client("b") is None
+            assert manager.get("a") is a
+            assert manager.get("c") is c
+
+        before = list(sdk.events)
+        a.close()
+        assert builder.add_context("a", model_requested=True).status is ActivationStatus.ALREADY_ACTIVE
+        assert sdk.events[len(before):] == [("client-close", "https://a.example"), ("http-close", None)]
+        assert builder.add_context("b").status is ActivationStatus.LOADED
+
+
+@pytest.mark.parametrize("tolerant", [False, True])
+def test_startup_context_failure_policy(sdk, tmp_path, monkeypatch, caplog, tolerant):
+    from eskit.ai import helper
+    from eskit.cli import build_parser
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"mcp_servers": {
+        **{name: server(name) for name in ("a", "b", "c")},
+        "disabled": {**server("disabled"), "enabled": False},
+    }}))
+    sdk.barriers["https://b.example"] = RuntimeError(SECRET)
+    run = Mock()
+    monkeypatch.setattr(helper, "run_agent", run)
+    args = build_parser().parse_args([
+        "ai", "Question", "--config", str(config), "--host", "test",
+        "--contexts", "snapshot", "cat", "cat",
+        "--mcp-contexts", "c", "disabled", "cat", "b", "a", "unknown",
+        *(["--ignore-context-errors"] if tolerant else []),
+    ])
+    result = args.function(args)
+    opened = [value for action, value in sdk.events if action == "client-open"]
+    if tolerant:
+        assert result == 0
+        assert opened == ["https://a.example", "https://c.example"]
+        run.assert_called_once()
+        kwargs = run.call_args.kwargs
+        assert kwargs["context_builder"].get_context().active_contexts == {"cat", "snapshot", "a", "c"}
+        summary = kwargs["options"]["startup_context_activation"]
+        assert summary["status"] == "partial_success"
+        assert summary["loaded_contexts"] == ["cat", "snapshot", "a", "c"]
+        assert [item["reason"] for item in summary["failed_contexts"]] == [
+            "initialization_failed", "wrong_context_type", "disabled_context",
+        ]
+        assert summary["unknown_contexts"] == [{"context": "unknown", "reason": "unknown_context"}]
+        assert SECRET not in json.dumps(summary)
+    else:
+        assert not result.success
+        assert opened == ["https://a.example"]
+        run.assert_not_called()
+    assert "initialization_failed" in caplog.text
+    assert SECRET not in caplog.text
+    assert all(not thread.is_alive() for thread in sdk.portal_threads)
+
+
+def test_dynamic_context_uses_session_manager_and_keeps_provider_filter(sdk, tmp_path, monkeypatch):
+    from eskit.ai import helper
+    from eskit.ai.response import LLMResponse, ToolCall
+    from eskit.cli import build_parser
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"mcp_servers": {
+        name: server(name) for name in ("a", "b")
+    }}))
+    sdk.barriers["https://b.example"] = RuntimeError(SECRET)
+    calls = [
+        ToolCall(id="one", name="add_context", arguments={"contexts": ["a", "b", "cat", "a"]}),
+        ToolCall(id="two", name="add_context", arguments={"contexts": ["a"]}),
+    ]
+    replies = []
+    rounds = []
+
+    def ask(**kwargs):
+        rounds.append((list(kwargs["options"]["active_contexts"]), list(sdk.events)))
+        assert not any(tool.name.startswith("mcp__") for tool in kwargs["tools"])
+        if calls:
+            return LLMResponse("", [calls.pop(0)])
+        return LLMResponse("done")
+
+    def collect(_messages, _response, results):
+        replies.extend(json.loads(result) for _, result in results)
+
+    monkeypatch.setattr(helper, "ask", ask)
+    monkeypatch.setitem(helper.MESSAGE_HANDLERS, "qwen3:4b", collect)
+    args = build_parser().parse_args(["ai", "Question", "--config", str(config), "--host", "test", "--model", "qwen3:4b"])
+    assert args.function(args) == 0
+    assert rounds[0] == ([], [])
+    assert rounds[1][0] == ["a", "cat"]
+    assert rounds[1] == rounds[2]
+    assert sdk.events.count(("list-tools", "https://a.example")) == 1
+    assert replies[0]["status"] == "partial_success"
+    assert replies[0]["loaded_contexts"] == ["a", "cat"]
+    assert replies[0]["failed_contexts"][0]["reason"] == "initialization_failed"
+    assert replies[1] == {"status": "success", "loaded_contexts": [], "already_active_contexts": ["a"]}
+    assert SECRET not in json.dumps(replies)
+    assert all(not thread.is_alive() for thread in sdk.portal_threads)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_activation_commit_boundary_controls_connection_rollback(sdk, monkeypatch, interrupt):
+    from eskit.ai.context import ContextToolBuilder, NativeContextLoader
+    from eskit.ai.mcp_context import MCPContextLoader
+
+    def observe(event, data):
+        if event == "context_activation_completed" and data["outcome"] == "loaded":
+            raise RuntimeError("subscriber failed after publication")
+
+    servers = {"a": server("a")}
+    with MCPClientManager(servers) as manager:
+        builder = ContextToolBuilder(
+            NativeContextLoader({"commands": {}}), [MCPContextLoader(servers, manager)], observe=observe,
+        )
+        compiled = builder.get_context()
+        if interrupt:
+            with monkeypatch.context() as patch:
+                patch.setattr(builder, "_compile", Mock(side_effect=KeyboardInterrupt))
+                with pytest.raises(KeyboardInterrupt):
+                    builder.add_context("a")
+            assert manager.registered_client("a") is None
+            assert builder.get_context() is compiled
+        else:
+            with pytest.raises(RuntimeError, match="after publication"):
+                builder.add_context("a")
+            assert manager.get("a").is_connected
+            assert builder.get_context().active_contexts == {"a"}

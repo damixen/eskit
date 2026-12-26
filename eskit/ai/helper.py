@@ -80,7 +80,11 @@ def run_agent(
             tools=tools,
             events=events,
             options=options,
-            external_overview=context.external_overview,
+            external_overview={
+                entry["metadata"]["context"]: entry["description"]
+                for entry in context.external_overview.values()
+                if "context" in entry.get("metadata", {}) and "description" in entry
+            },
         )
 
         if not response.tool_calls:

@@ -4,9 +4,8 @@ from typing import Any
 
 
 EXTERNAL_CAPABILITY_INSTRUCTIONS = (
-    "MCP capabilities shown here are for reference, including internally active contexts. "
-    "MCP tools cannot be executed in this version. Do not request activation of an "
-    "overview-only capability or retry an unavailable context."
+    "Use add_context to request a context when needed. Registration does not grant "
+    "execution access. Only invoke tools listed in the current tool interface."
 )
 
 

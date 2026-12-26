@@ -49,8 +49,8 @@ When handling a request:
 4. After calling add_context, continue working on the original request
    using the newly available commands.
 
-5. Only tell the user that a command is unavailable if the required
-   context is not among the available contexts.
+5. Report unavailable commands when activation fails or the requested
+   command is absent from the current tool interface after activation.
    
 6. Loading a context does not complete the user's request.
    After loading the required contexts, use the available commands
@@ -141,7 +141,8 @@ def ask(
         ),
         (
             ("ESKit command description:", command_description),
-            ("External capability overview:", external_overview or None),
+            ("Additional available contexts:", external_overview or None),
+            ("Startup context activation:", options.get("startup_context_activation")),
         ),
     )
 

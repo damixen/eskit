@@ -86,7 +86,6 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, state)
     builder = ContextToolBuilder(
         NativeContextLoader({"commands": {}}),
         [loader] if with_mcp else [],
-        restricted_contexts=loader.available_contexts if with_mcp else frozenset(),
     )
     if state == "active":
         assert builder.add_context("telemetry").status is ActivationStatus.LOADED
@@ -126,16 +125,16 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, state)
     assert '"projected": true' in prompt
     assert events.llm_prompt.call_args.kwargs["system_prompt"] == prompt
     if with_mcp:
-        heading = "External capability overview:"
+        heading = "Additional available contexts:"
         assert prompt.index(heading) > prompt.index("ESKit command description:")
-        assert '"context": "telemetry"' in prompt
-        assert "activation of an overview-only capability" in prompt
-        assert f'"context_level": "{state}"' in prompt
-        assert "MCP tools cannot be executed" in prompt
+        assert '"telemetry": "Aggregated telemetry."' in prompt
+        assert "Only invoke tools listed in the current tool interface." in prompt
+        assert '"context_level"' not in prompt.split(heading, 1)[1]
+        assert '"first"' not in prompt
         assert "example.invalid" not in prompt
         assert "mcp__first__echo" not in str(request["tools"])
     else:
-        assert "External capability overview:" not in prompt
+        assert "Additional available contexts:" not in prompt
 
 
 class SyntheticLoader:
@@ -232,14 +231,18 @@ def test_builder_does_not_publish_tool_collisions(tool_name):
     builder = ContextToolBuilder(native, [loader])
     initial = builder.get_context()
 
-    outcome = builder.add_context("synthetic")
-    assert outcome.status is ActivationStatus.FAILED
-    assert outcome.reason == "duplicate_tool"
-    assert builder.get_context() is initial
-    assert not loader.active_contexts
+    for remaining in (2, 1):
+        outcome = builder.add_context("synthetic")
+        assert outcome.status is ActivationStatus.FAILED
+        assert outcome.reason == "duplicate_tool"
+        assert outcome.attempts_remaining == remaining
+        assert builder.get_context() is initial
+        assert not loader.active_contexts
     loader.tool_name = "calculate"
     assert builder.add_context("synthetic").status is ActivationStatus.LOADED
     assert builder.get_context().active_contexts == {"cat", "synthetic"}
+    assert builder.add_context("synthetic", model_requested=True).status is ActivationStatus.ALREADY_ACTIVE
+    assert loader.load_calls == ["synthetic"] * 3
 
 
 def test_ai_output_only_and_describe_export_same_native_context(tmp_path, monkeypatch):

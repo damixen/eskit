@@ -1060,6 +1060,52 @@ def project_tool_result(
     return projected_result
 
 
+_CONTEXT_ACTIVATION_REASONS = frozenset({
+    "activation_unavailable", "attempt_limit", "authentication_rejected", "connect_timeout", "connection_unavailable",
+    "disabled_context", "discovery_failed", "duplicate_remote_tool", "duplicate_tool",
+    "http_rejected", "initialization_failed", "invalid_bindings", "invalid_tool_name",
+    "invalid_tool_schema", "listing_timeout", "mcp_error", "missing_credential",
+    "overview_collision", "page_limit", "repeated_cursor", "reserved_namespace",
+    "runtime_start_failed", "service_unavailable", "stale_registration", "tls_error",
+    "unknown_context", "wrong_context_type",
+})
+
+
+def _context_activation_reason(outcome):
+    if outcome.reason in _CONTEXT_ACTIVATION_REASONS:
+        return outcome.reason
+    return "activation_failed"
+
+
+def _context_activation_summary(outcomes):
+    from eskit.ai.context import ActivationStatus
+
+    summary = {"loaded_contexts": [], "already_active_contexts": []}
+    categories = {
+        ActivationStatus.LOADED: "loaded_contexts",
+        ActivationStatus.ALREADY_ACTIVE: "already_active_contexts",
+        ActivationStatus.UNKNOWN: "unknown_contexts",
+        ActivationStatus.UNAVAILABLE: "unavailable_contexts",
+        ActivationStatus.FAILED: "failed_contexts",
+        ActivationStatus.BLOCKED: "blocked_contexts",
+    }
+    failures = 0
+    for context, outcome in outcomes:
+        value = context
+        if outcome.status not in {ActivationStatus.LOADED, ActivationStatus.ALREADY_ACTIVE}:
+            failures += 1
+            value = {"context": context, "reason": _context_activation_reason(outcome)}
+            if outcome.attempts_remaining is not None:
+                value["attempts_remaining"] = outcome.attempts_remaining
+        summary.setdefault(categories[outcome.status], []).append(value)
+    summary["status"] = (
+        "success" if not failures else
+        "partial_success" if failures < len(outcomes) else
+        "failure"
+    )
+    return summary
+
+
 def execute_command(
     tool_call: ToolCall,
     tools,
@@ -1070,8 +1116,6 @@ def execute_command(
     disclosure: EventDisclosure | None = None,
     session_config: Config | None = None,
 ):
-
-    from eskit.ai.context import ActivationStatus
 
     if tool_call:
         if any(
@@ -1120,44 +1164,11 @@ def execute_command(
             ret = {"success": True, "code": "SUCCESS", "message": "", "value": "waited"}
             ai_ret = "waited"
         elif tool_call.name == "add_context":
-            loaded = []
-            unavailable = []
-            unknown = []
-            messages = []
-            failed = []
-            blocked = []
-            for context in sorted(set(tool_call.arguments["contexts"])):
-                outcome = context_builder.add_context(context, model_requested=True)
-                if outcome.status is ActivationStatus.UNKNOWN:
-                    unknown.append(context)
-                elif outcome.status is ActivationStatus.UNAVAILABLE:
-                    unavailable.append(context)
-                    if outcome.message and outcome.message not in messages:
-                        messages.append(outcome.message)
-                elif outcome.status in {ActivationStatus.LOADED, ActivationStatus.ALREADY_ACTIVE}:
-                    loaded.append(context)
-                elif outcome.status in {ActivationStatus.FAILED, ActivationStatus.BLOCKED}:
-                    target = failed if outcome.status is ActivationStatus.FAILED else blocked
-                    target.append({
-                        "context": context,
-                        "reason": outcome.reason,
-                        "message": outcome.message,
-                        "attempts_remaining": outcome.attempts_remaining,
-                    })
-
-            ai_ret = "added"
-            if unavailable or unknown or failed or blocked:
-                result = {"loaded_contexts": loaded}
-                if unavailable:
-                    result["unavailable_contexts"] = unavailable
-                    result["message"] = " ".join(messages)
-                if unknown:
-                    result["unknown_contexts"] = unknown
-                if failed:
-                    result["failed_contexts"] = failed
-                if blocked:
-                    result["blocked_contexts"] = blocked
-                ai_ret = json.dumps(result)
+            outcomes = [
+                (context, context_builder.add_context(context, model_requested=True))
+                for context in sorted(set(tool_call.arguments["contexts"]))
+            ]
+            ai_ret = json.dumps(_context_activation_summary(outcomes))
         else:
             from eskit.ai.tool import to_argparse
 
@@ -1262,10 +1273,17 @@ def resolve_tool_call_projections(args, views):
     return projections
 
 
+class _StartupContextFailure(Exception):
+    """Exit the manager scope with a primary startup activation failure."""
+
+
 def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_registry: PolicyRegistry | None = None):
     from contextlib import nullcontext
 
-    from eskit.ai.context import ActivationStatus, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
+    from eskit.ai.context import (
+        ActivationStatus, ContextActivation, ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader,
+    )
+    from eskit.render.mcp import terminal_text
     policies = policy_registry if policy_registry is not None else PolicyRegistry()
     try:
         trace_network = getattr(args, "trace_network", False)
@@ -1278,12 +1296,8 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
         selections = data_policy_selections(app_context.config, policies)
         if selections and event_disclosure is not None:
             raise ConfigError("Configured data policies cannot be combined with an injected event disclosure.")
+        mcp_contexts = {server["context"]: name for name, server in mcp_servers.items()}
         enabled = frozenset(server["context"] for server in mcp_servers.values() if server["enabled"])
-        requested_mcp = set(getattr(args, "mcp_contexts", None) or ())
-        invalid_mcp = requested_mcp - enabled
-        if invalid_mcp:
-            names = ", ".join(sorted(invalid_mcp))
-            raise ConfigError(f"--mcp-contexts requires enabled MCP context IDs: {names}")
     except ESKitError as error:
         logger.error("%s", error)
         return Result.fail(ResultCode.INTERNAL_ERROR, "Failed to load context.")
@@ -1304,8 +1318,26 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
 
     command_ir = describe_parser(build_parser())
 
+    mcp_activation_started = False
+
     def observe_activation(event, data):
+        nonlocal mcp_activation_started
+        if event == "context_activation_started" and data["context"] in enabled:
+            mcp_activation_started = True
         getattr(events, event)(data)
+
+    def report_startup_failure(context, outcome, server_id):
+        sources = (SourceRef(SourceKind.MCP_SERVER, server_id),) if server_id is not None else ()
+        summary = f"Context {context!r} failed to activate ({_context_activation_reason(outcome)})."
+        diagnostic = f"{summary} {outcome.message}" if outcome.message else summary
+        if outcome.cleanup_failed:
+            diagnostic += " MCP cleanup also failed."
+        events.error(diagnostic, sources=sources)
+        view = disclosure.disclose_payload(
+            {"error": diagnostic}, sources, DisclosureDestination.CLI_TRANSCRIPT,
+        )
+        if view.data is not None and isinstance(view.data.get("error"), str):
+            logger.error("%s", terminal_text(view.data["error"]))
 
     def warn_missing_includes(server_id, missing):
         logger.warning("MCP server %r did not return requested tools: %r", server_id, missing)
@@ -1329,19 +1361,41 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
                 mcp_servers, manager, events=events, warn_missing_includes=warn_missing_includes,
             )] if manager else []
             builder = ContextToolBuilder(
-                NativeContextLoader(command_ir, args.contexts or ()),
+                NativeContextLoader(command_ir),
                 loaders,
-                restricted_contexts=enabled,
                 observe=observe_activation,
             )
-            for context in sorted(requested_mcp):
-                outcome = builder.add_context(context)
-                if outcome.status is not ActivationStatus.LOADED:
-                    raise MCPClientError(
-                        f"MCP context {context!r} failed to activate: {outcome.message}",
-                        reason=outcome.reason,
-                    )
-            return _run_ai_session(args, app_context, command_ir, builder, events, disclosure=disclosure)
+            outcomes = []
+            startup_failed = False
+            for is_mcp, selections in (
+                (False, args.contexts),
+                (True, getattr(args, "mcp_contexts", None)),
+            ):
+                for context in sorted(set(selections or ())):
+                    server_id = mcp_contexts.get(context)
+                    if context in (enabled if is_mcp else NATIVE_CONTEXTS):
+                        outcome = builder.add_context(context)
+                    elif (is_mcp and context in NATIVE_CONTEXTS) or (not is_mcp and server_id is not None):
+                        outcome = ContextActivation(ActivationStatus.FAILED, reason="wrong_context_type")
+                    elif server_id is not None:
+                        outcome = ContextActivation(ActivationStatus.FAILED, reason="disabled_context")
+                    else:
+                        outcome = ContextActivation(ActivationStatus.UNKNOWN, reason="unknown_context")
+                    outcomes.append((context, outcome))
+                    if outcome.status in {ActivationStatus.LOADED, ActivationStatus.ALREADY_ACTIVE}:
+                        continue
+                    startup_failed = True
+                    report_startup_failure(context, outcome, server_id)
+                    if not getattr(args, "ignore_context_errors", False):
+                        raise _StartupContextFailure("Failed to activate a requested startup context.")
+            return _run_ai_session(
+                args, app_context, command_ir, builder, events, disclosure=disclosure,
+                startup_context_activation=_context_activation_summary(outcomes) if startup_failed else None,
+            )
+    except _StartupContextFailure as error:
+        for note in getattr(error, "__notes__", ()):
+            logger.error("%s", note)
+        return Result.fail(ResultCode.INTERNAL_ERROR, str(error))
     except MCPClientError as error:
         logger.error("%s", error)
         events.error(str(error))
@@ -1349,7 +1403,7 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
             events.error(note)
         return Result.fail(ResultCode.INTERNAL_ERROR, str(error))
     except BaseException as error:
-        if requested_mcp:
+        if mcp_activation_started:
             try:
                 events.mcp_session_ended(
                     outcome="unexpected_error" if isinstance(error, Exception) else "interrupted",
@@ -1383,7 +1437,9 @@ def _disclosed_ai_catalog(compiled, disclosure):
     return tools, overview
 
 
-def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, disclosure):
+def _run_ai_session(
+    args, app_context, command_ir, builder, event_emitter, *, disclosure, startup_context_activation=None,
+):
     compiled = builder.get_context()
     optimized_command_ir = compiled.command_ir
     if args.output_command_json:
@@ -1429,6 +1485,9 @@ def _run_ai_session(args, app_context, command_ir, builder, event_emitter, *, di
         active_contexts=sorted(compiled.active_contexts),
         tool_call_projections=projections,
     )
+
+    if startup_context_activation is not None:
+        options["startup_context_activation"] = startup_context_activation
 
     event_emitter.run_started(
         args.model,
@@ -2272,7 +2331,13 @@ def build_parser(*, ai_dispatch=False):
     ai_parser.add_argument(
         "--contexts",
         nargs="+",
-        choices=sorted(NATIVE_CONTEXTS),
+        metavar="CONTEXT",
+        help=f"Select native contexts. Available: {', '.join(sorted(NATIVE_CONTEXTS))}.",
+    )
+    ai_parser.add_argument(
+        "--ignore-context-errors",
+        action="store_true",
+        help="Continue when a requested startup context cannot be activated.",
     )
     ai_parser.add_argument(
         "--mcp-contexts",

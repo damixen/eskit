@@ -110,9 +110,13 @@ class MCPClientManager:
             error.add_note(note)
         raise error from None
 
-    def get(self, server_id: str) -> MCPClient:
+    def registered_client(self, server_id: str) -> MCPClient | None:
+        """Inspect session ownership without reaching the transport."""
         self._server(server_id)
-        client = self._clients.get(server_id)
+        return self._clients.get(server_id)
+
+    def get(self, server_id: str) -> MCPClient:
+        client = self.registered_client(server_id)
         if client is None or not client.is_connected:
             raise MCPClientError(f"MCP server {server_id!r} is not connected.")
         return client

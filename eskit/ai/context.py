@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -66,6 +67,7 @@ class ContextActivation:
     message: str = ""
     reason: str = ""
     attempts_remaining: int | None = None
+    cleanup_failed: bool = False
 
 
 class ContextPreparationError(ValueError):
@@ -326,11 +328,11 @@ class ContextToolBuilder:
     def add_context(self, context: str, *, model_requested: bool = False) -> ContextActivation:
         loader = self._owners.get(context)
         if loader is None:
-            return ContextActivation(ActivationStatus.UNKNOWN)
-        if model_requested and context in self._restricted_contexts:
-            return ContextActivation(ActivationStatus.UNAVAILABLE, MCP_ACTIVATION_UNAVAILABLE)
+            return ContextActivation(ActivationStatus.UNKNOWN, reason="unknown_context")
         if context in loader.active_contexts:
             return ContextActivation(ActivationStatus.ALREADY_ACTIVE)
+        if model_requested and context in self._restricted_contexts:
+            return ContextActivation(ActivationStatus.UNAVAILABLE, MCP_ACTIVATION_UNAVAILABLE, "activation_unavailable")
 
         attempts = self._attempts.get(context, 0)
         remaining = _MAX_ACTIVATION_ATTEMPTS - attempts
@@ -346,23 +348,31 @@ class ContextToolBuilder:
         if self._observe:
             self._observe("context_activation_started", {"context": context, "attempt": attempts + 1})
         try:
-            prepared = loader.prepare_context(context)
-            if (
-                prepared.context_id != context
-                or prepared.active_contexts != loader.active_contexts | {context}
-            ):
-                raise RuntimeError("Loader returned an invalid prepared context.")
-            compiled = self._compile(loader, prepared)
-            loader.commit_context(prepared)
-            self._context = compiled
+            activation_scope = getattr(loader, "activation_scope", nullcontext)
+            with activation_scope(context):
+                prepared = loader.prepare_context(context)
+                if (
+                    prepared.context_id != context
+                    or prepared.active_contexts != loader.active_contexts | {context}
+                ):
+                    raise RuntimeError("Loader returned an invalid prepared context.")
+                compiled = self._compile(loader, prepared)
+                loader.commit_context(prepared)
+                self._context = compiled
         except ContextPreparationError as failure:
-            result = ContextActivation(ActivationStatus.FAILED, str(failure), failure.reason, remaining - 1)
+            result = ContextActivation(
+                ActivationStatus.FAILED, str(failure), failure.reason, remaining - 1,
+                cleanup_failed=bool(getattr(failure, "__notes__", ())),
+            )
         except BaseException as failure:
             if self._observe:
                 reason = "unexpected_error" if isinstance(failure, Exception) else "interrupted"
-                self._observe("context_activation_completed", {
-                    "context": context, "outcome": reason, "attempts_remaining": remaining - 1,
-                })
+                try:
+                    self._observe("context_activation_completed", {
+                        "context": context, "outcome": reason, "attempts_remaining": remaining - 1,
+                    })
+                except Exception:
+                    failure.add_note("Context activation outcome could not be recorded.")
             raise
         else:
             result = ContextActivation(ActivationStatus.LOADED)

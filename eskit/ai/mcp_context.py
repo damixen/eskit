@@ -1,6 +1,7 @@
 """Discovery-backed MCP context preparation for internal activation and exports."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import cast
 
@@ -98,6 +99,25 @@ class MCPContextLoader:
     def build(self) -> ExternalContextBuildResult:
         return deepcopy(self._state[0])
 
+    @contextmanager
+    def activation_scope(self, context: str):
+        server_id = self._owners[context]
+        previous = self._manager.registered_client(server_id)
+        try:
+            yield
+        except BaseException as primary:
+            try:
+                current = self._manager.registered_client(server_id)
+                cleanup_reason = (
+                    self._manager.invalidate(server_id, current)
+                    if current is not None and current is not previous else None
+                )
+            except BaseException:
+                cleanup_reason = "client_cleanup_failed"
+            if cleanup_reason:
+                primary.add_note("MCP activation connection cleanup also failed.")
+            raise
+
     def prepare_context(self, context: str) -> PreparedContext[ExternalContextBuildResult]:
         server_id = self._owners[context]
         try:
@@ -106,8 +126,10 @@ class MCPContextLoader:
                 call_id=self._call_id, warn_missing_includes=self._warn_missing_includes,
             )
         except MCPClientError as failure:
-            # The client exposes only sanitized diagnostics.
-            raise ContextPreparationError(failure.reason, str(failure)) from None
+            error = ContextPreparationError(failure.reason, str(failure))
+            if getattr(failure, "__notes__", ()):
+                error.add_note("MCP cleanup also failed during activation.")
+            raise error from None
 
         result = self.build()
         register_mcp_catalog(result, server_id, discovered)

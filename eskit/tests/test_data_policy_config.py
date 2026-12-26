@@ -198,8 +198,12 @@ def test_disabled_restrictive_selection_blocks_unknown_and_mixed_ai_events(tmp_p
     output = capsys.readouterr()
     assert CANARY not in output.out + output.err + trace.read_text()
     records = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert [item["disclosure"]["reason"] for item in records] == [
-        "unresolved_source", "unresolved_source", "unsupported_mixed_sources",
+    assert [(item["type"], item["disclosure"]["reason"]) for item in records] == [
+        ("ai.context_activation_started", "unresolved_source"),
+        ("ai.context_activation_completed", "unresolved_source"),
+        ("ai.run_started", "unresolved_source"),
+        ("ai.user_input_requested", "unresolved_source"),
+        ("ai.tool_result", "unsupported_mixed_sources"),
     ]
     assert all(item["data"] == {} for item in records)
 

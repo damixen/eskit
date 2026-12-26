@@ -89,7 +89,10 @@ def add_add_context_tool(tools, available_contexts):
             "that is not loaded. "
             "This is an internal action. Load contexts without asking the user. "
             "Follow the operation's authorization and confirmation requirements "
-            "before executing it. "
+            "before executing it. Activation can partially succeed. Use successfully loaded "
+            "contexts and treat already-active contexts as loaded. Continue with available "
+            "capabilities when possible. Do not retry failed contexts automatically. "
+            "Tell the user if a failure blocks the task and only report operations that completed. "
             f"Available contexts: {contexts}."
         ),
         input_schema={

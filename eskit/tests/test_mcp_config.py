@@ -102,13 +102,13 @@ def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selec
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"mcp_servers": {"first": {**SERVER, "enabled": enabled}}}))
     captured = []
-    original_build = ContextToolBuilder.build
+    original = ContextToolBuilder.__init__
 
-    def capture_build(builder):
+    def capture_builder(builder, *args, **kwargs):
+        original(builder, *args, **kwargs)
         captured.append(builder)
-        return original_build(builder)
 
-    monkeypatch.setattr(ContextToolBuilder, "build", capture_build)
+    monkeypatch.setattr(ContextToolBuilder, "__init__", capture_builder)
     cli = ["ai", "", "--config", str(config), "--host", "test"]
     if native:
         cli.extend(["--contexts", *native])
@@ -118,8 +118,9 @@ def test_cli_mcp_context_selection(tmp_path, monkeypatch, caplog, enabled, selec
     result = args.function(args)
     if not valid:
         assert not result.success
-        assert "requires enabled MCP context IDs" in caplog.text
-        assert not captured
+        reason = "unknown_context" if enabled else "disabled_context"
+        assert reason in caplog.text
+        assert not captured[0].get_context().active_contexts
         return
 
     assert result == ExitCode.SUCCESS
@@ -153,16 +154,13 @@ def test_add_context_reports_unavailable_mcp_and_loads_native(requested):
     response = execute_command(call, list(builder.get_context().tools), events, builder, {})
     native = {"cat"} & set(requested)
     assert builder.get_context().active_contexts == native
-    if set(requested) - {"cat"}:
-        payload = json.loads(response)
-        assert payload["loaded_contexts"] == sorted(native)
-        if "telemetry" in requested:
-            assert payload["unavailable_contexts"] == ["telemetry"]
-            assert "activation is unavailable" in payload["message"]
-        if "unknown" in requested:
-            assert payload["unknown_contexts"] == ["unknown"]
-    else:
-        assert response == "added"
+    payload = json.loads(response)
+    assert payload["loaded_contexts"] == sorted(native)
+    assert not payload["already_active_contexts"]
+    if "telemetry" in requested:
+        assert payload["unavailable_contexts"] == [{"context": "telemetry", "reason": "activation_unavailable"}]
+    if "unknown" in requested:
+        assert payload["unknown_contexts"] == [{"context": "unknown", "reason": "unknown_context"}]
     events.tool_result.assert_called_once_with("add_context", response)
 
 
@@ -184,7 +182,7 @@ def test_executor_reports_failed_and_blocked_contexts():
     builder = Mock()
     builder.add_context.side_effect = [
         ContextActivation(ActivationStatus.LOADED),
-        ContextActivation(ActivationStatus.FAILED, "Discovery failed.", "discovery_failed", 0),
+        ContextActivation(ActivationStatus.FAILED, "Raw error message", "Untrusted diagnostic", 0),
         ContextActivation(ActivationStatus.BLOCKED, "Attempts exhausted.", "attempt_limit", 0),
     ]
     call = ToolCall(id="test", name="add_context",
@@ -192,8 +190,8 @@ def test_executor_reports_failed_and_blocked_contexts():
     payload = json.loads(execute_command(call, [], Mock(), builder, {}))
     assert payload["loaded_contexts"] == ["cat"]
     assert payload["failed_contexts"] == [{
-        "context": "first", "message": "Discovery failed.",
-        "reason": "discovery_failed", "attempts_remaining": 0,
+        "context": "first",
+        "reason": "activation_failed", "attempts_remaining": 0,
     }]
     assert payload["blocked_contexts"][0]["context"] == "second"
     assert [call.args[0] for call in builder.add_context.call_args_list] == ["cat", "first", "second"]
@@ -230,3 +228,27 @@ def test_duplicate_mcp_checks_are_scoped_to_configuration_boundary(tmp_path):
     path = tmp_path / "config.json"
     path.write_text('{"other":{"mcp_servers":1,"mcp_servers":2},"mcp_servers":{}}')
     assert load_config(path) == {"other": {"mcp_servers": 2}, "mcp_servers": {}}
+
+
+def test_ai_context_help_and_invalid_config_with_ignore(tmp_path, capsys, monkeypatch):
+    from eskit.ai import helper
+
+    parser = build_parser()
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(["ai", "--help"])
+    assert help_exit.value.code == 0
+    help_output = capsys.readouterr().out
+    assert "--ignore-context-errors" in help_output
+    available = help_output.split("Select native contexts. Available:", 1)[1].split("--", 1)[0]
+    assert all(name in available for name in NATIVE_CONTEXTS)
+
+    config = tmp_path / "invalid.json"
+    config.write_text(json.dumps({"mcp_servers": {"first": {**SERVER, "enabled": "wrong"}}}))
+    agent = Mock()
+    monkeypatch.setattr(helper, "run_agent", agent)
+    args = parser.parse_args([
+        "ai", "Question", "--config", str(config), "--host", "test",
+        "--mcp-contexts", "telemetry", "--ignore-context-errors",
+    ])
+    assert not args.function(args).success
+    agent.assert_not_called()
