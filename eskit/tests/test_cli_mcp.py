@@ -347,7 +347,7 @@ def test_failed_processing_has_no_raw_fallback(tmp_path, capsys, monkeypatch):
 
     monkeypatch.setattr(
         "eskit.ai.mcp_invocation.process_mcp_execution_result",
-        lambda *args: ProcessingResult(ProcessingStatus.FAILED, "processing_failure", "Processing failed."),
+        lambda *args, **kwargs: ProcessingResult(ProcessingStatus.FAILED, "processing_failure", "Processing failed."),
     )
     wire = RichWire()
     with wire.manager(monkeypatch):

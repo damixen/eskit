@@ -171,6 +171,8 @@ class CompiledContext:
 
     @property
     def provider_tools(self) -> tuple[ToolDefinition, ...]:
+        # Temporary through C.6e. Enable MCP exposure in C.6f only after provider schema fidelity
+        # (MCP-005), reviewed result admission, and provider integration are ready.
         return deepcopy(tuple(tool for tool in self._tools if tool.name not in self._bindings))
 
 

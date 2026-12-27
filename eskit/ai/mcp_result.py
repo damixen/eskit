@@ -34,7 +34,16 @@ _UNSUPPORTED_TYPES = {ImageContent: "image", AudioContent: "audio", EmbeddedReso
 
 
 class _UnsupportedContent(ValueError):
-    pass
+    def __init__(self, label: str, index: int):
+        super().__init__(f"MCP result contains unsupported content type '{label}' at content[{index}].")
+        self.label = label
+        self.index = index
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnsupportedMCPContent(ProcessingResult[ExternalToolResult]):
+    content_type: str
+    content_index: int
 
 
 class _InvalidContent(ValueError):
@@ -89,9 +98,7 @@ def _normalize(raw: CallToolResult, server_id: str, tool_name: str) -> ExternalT
         else:
             label = _UNSUPPORTED_TYPES.get(type(block))
             if label is not None and block.type == label:
-                raise _UnsupportedContent(
-                    f"MCP result contains unsupported content type '{label}' at content[{index}]."
-                )
+                raise _UnsupportedContent(label, index)
             raise _InvalidContent
     structured = raw.structured_content
     if structured is not None and type(structured) is not dict:
@@ -208,6 +215,8 @@ def process_mcp_execution_result(
     context: CompiledContext,
     servers: Mapping[str, MCPServerConfig],
     registered_tool_name: str,
+    *,
+    deduplicate_text: bool = True,
 ) -> ExternalProcessingResult | None:
     """Process decoded results independently of the original execution outcome."""
     if not can_process_mcp_result(execution):
@@ -239,15 +248,17 @@ def process_mcp_execution_result(
             return ProcessingResult(
                 ProcessingStatus.FAILED, "inconsistent_sdk_result", "Decoded MCP result status is inconsistent.",
             )
-        return run_processing(normalized, (
-            _SizeLimit(maximum), _OutputSchema(definition.output_schema), _DeduplicateText(),
-        ))
+        validation = (_SizeLimit(maximum), _OutputSchema(definition.output_schema))
+        return run_processing(normalized, (*validation, _DeduplicateText()) if deduplicate_text else validation)
     except (UnicodeError, RecursionError):
         return ProcessingResult(
             ProcessingStatus.BLOCKED, "invalid_encoding", "MCP result contains invalid UTF-8 or excessively nested data.",
         )
     except _UnsupportedContent as error:
-        return ProcessingResult(ProcessingStatus.BLOCKED, "unsupported_content_type", str(error))
+        return UnsupportedMCPContent(
+            ProcessingStatus.BLOCKED, "unsupported_content_type", str(error),
+            content_type=error.label, content_index=error.index,
+        )
     except _InvalidContent:
         return ProcessingResult(
             ProcessingStatus.BLOCKED, "invalid_content", "MCP result contains invalid JSON or malformed content.",

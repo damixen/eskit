@@ -1131,6 +1131,8 @@ def execute_command(
         return None
     if _has_ai_configuration_override(tool_call.arguments):
         return _reject_ai_tool(tool_call, events, "Configuration is controlled by the AI session.")
+    # Keep the standalone CLI blocked. The MCP alias refusal is temporary until
+    # C.6f reviews provider integration, result admission, and MCP-005 schema fidelity.
     if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
         return _reject_ai_tool(tool_call, events, "MCP tool execution is unavailable to the provider.")
     if not any(tool.name == tool_call.name for tool in tools):
@@ -1152,7 +1154,6 @@ def execute_canonical_tool(
 ):
     """Execute an internal canonical call against the latest session snapshot."""
     from eskit.ai.context import MCP_TOOL_PREFIX
-    from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
 
     snapshot = context_builder.get_context()
     name = tool_call.name
@@ -1161,9 +1162,9 @@ def execute_canonical_tool(
     registered = any(tool.name == name for tool in tools)
     if binding is not None or name.startswith(MCP_TOOL_PREFIX):
         if not registered:
-            return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="unregistered_tool", failure_stage="input")
+            return _reject_canonical_mcp("unregistered_tool")
         if binding is None:
-            return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="invalid_binding", failure_stage="input")
+            return _reject_canonical_mcp("invalid_binding")
         return _execute_canonical_mcp(
             tool_call, snapshot, binding, events, mcp_servers or {}, mcp_manager,
             disclosure=disclosure, policy_registry=policy_registry, policy_selections=policy_selections,
@@ -1175,16 +1176,27 @@ def execute_canonical_tool(
     )
 
 
+def _reject_canonical_mcp(reason):
+    from eskit.ai.mcp_ai_response import mcp_execution_to_ai_response
+    from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
+
+    return mcp_execution_to_ai_response(
+        MCPExecutionResult(MCPExecutionStatus.REJECTED, reason=reason, failure_stage="input"),
+    )
+
+
 def _execute_canonical_mcp(
     tool_call, snapshot, binding, events, servers, manager, *, disclosure, policy_registry, policy_selections,
 ):
+    from eskit.ai.mcp_ai_response import admit_mcp_ai_result, mcp_execution_to_ai_response
     from eskit.ai.mcp_confirmation import confirm_mcp_invocation
+    from eskit.ai.mcp_invocation import process_mcp_source_result
     from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus, execute_mcp_tool
     from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
 
     definition = snapshot.mcp_definition(tool_call.name)
     if definition is None or definition.name != binding.remote_tool_name or binding.registration is None:
-        return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="invalid_binding", failure_stage="input")
+        return _reject_canonical_mcp("invalid_binding")
     server = servers.get(binding.server_id)
     entry = snapshot.external_overview.get(binding.server_id, {})
     if (
@@ -1192,12 +1204,12 @@ def _execute_canonical_mcp(
         or entry.get("metadata", {}).get("context") != server.get("context")
         or server.get("context") not in snapshot.active_contexts
     ):
-        return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="ineligible_server", failure_stage="input")
+        return _reject_canonical_mcp("ineligible_server")
     if manager is None:
-        return MCPExecutionResult(
+        return mcp_execution_to_ai_response(MCPExecutionResult(
             MCPExecutionStatus.INVOCATION_FAILED, server_id=binding.server_id,
             remote_tool_name=binding.remote_tool_name, reason="client_unavailable", failure_stage="authorization",
-        )
+        ))
 
     lifecycle = ToolLifecycle(
         implementation="mcp", source=SourceRef(SourceKind.MCP_SERVER, binding.server_id),
@@ -1214,15 +1226,26 @@ def _execute_canonical_mcp(
         lifecycle=lifecycle, events=events, disclosure_registry=policy_registry,
         disclosure_selections=policy_selections, preview_disclosure=disclosure,
     )
+    processing = process_mcp_source_result(
+        result, snapshot, servers, tool_call.name, lifecycle=lifecycle, events=events, deduplicate_text=False,
+    )
+    if processing is not None:
+        processing = admit_mcp_ai_result(
+            processing, result, server, lifecycle=lifecycle, events=events,
+            selections=policy_selections, disclosure=disclosure,
+        )
+    response = mcp_execution_to_ai_response(result, processing)
     exit_class = {
         MCPExecutionStatus.SUCCESS: "success",
         MCPExecutionStatus.CANCELED: "canceled",
     }.get(result.status, "failure")
     events.tool_call_completed(
         **identity, exit_class=exit_class, execution_status=result.status.value,
+        processing_status=processing.status.value if processing is not None else None,
+        processing_reason=processing.reason if processing is not None else None,
         cleanup_reason=result.cleanup_reason, duration_ms=elapsed_ms(lifecycle.started),
     )
-    return result
+    return response
 
 
 def _execute_local_ai_tool(

@@ -173,17 +173,23 @@ def test_network_headers_use_sensitive_disclosure(tmp_path, monkeypatch):
     assert requests and all(row["headers"]["accept"] == "[REDACTED]" for row in requests)
 
 
-@pytest.mark.parametrize("flags", [(), ("--trace-network",), ("--trace-protocol",),
-                                    ("--trace-network", "--trace-protocol")])
-def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monkeypatch, flags):
+@pytest.mark.parametrize(("flags", "restrictive"), [
+    ((), False),
+    (("--trace-network",), False),
+    (("--trace-protocol",), False),
+    (("--trace-network", "--trace-protocol"), False),
+    (("--trace-network", "--trace-protocol"), True),
+])
+def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monkeypatch, flags, restrictive):
     from eskit import cli
     from eskit.ai import helper
-    from eskit.ai.mcp_execution import MCPExecutionStatus
     from eskit.ai.response import ToolCall
     from eskit.tests.test_mcp_controlled_invocation import ID, Wire
 
     wire = Wire()
-    path = config_path(tmp_path, pre_confirmed=["echo"])
+    path = config_path(
+        tmp_path, pre_confirmed=["echo"], **({"data_policy": "sensitive"} if restrictive else {}),
+    )
     trace = tmp_path / "ai-route.jsonl"
 
     def synthetic_agent(*, context_builder, executor, events, options, **kwargs):
@@ -197,9 +203,12 @@ def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monk
         assert alias not in {tool.name for tool in snapshot.provider_tools}
         for index in range(2):
             call = ToolCall(str(index), alias, {"value": "synthetic-argument"})
-            outcome = executor.keywords["canonical_executor"](call, events, context_builder, options)
-            assert outcome.status is MCPExecutionStatus.SUCCESS
-            assert outcome.permitted_requests == 1 and outcome.server_id == ID
+            response = json.loads(executor.keywords["canonical_executor"](call, events, context_builder, options))
+            outcome = response["value"]
+            assert response["success"] and outcome["execution_status"] == "success"
+            assert outcome["permitted_requests"] == 1 and outcome["source"]["server_id"] == ID
+            assert outcome["admission_status"] == ("withheld" if restrictive else "admitted")
+            assert ("result" in outcome) is not restrictive
             assert not wire.clients[0].is_closed
         forged = executor(call, snapshot.provider_tools, events, context_builder, options)
         assert json.loads(forged)["code"] == "INVALID_ARGUMENT"
@@ -218,6 +227,15 @@ def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monk
     names = [row["type"] for row in rows]
     assert names.count("tool.call_started") == names.count("tool.call_completed") == 2
     assert names.count("tool.invocation_started") == names.count("tool.invocation_completed") == 2
-    assert "tool.processing_started" not in names
+    processing = [row["data"] for row in rows if row["type"] == "tool.processing_completed"]
+    assert [(row["stage"], row["destination"]) for row in processing] == [
+        ("post_invocation", None), ("pre_disclosure", "provider"),
+    ] * 2
+    for call_id in {row["call_id"] for row in processing}:
+        assert [row["type"] for row in rows if row["data"].get("call_id") == call_id and row["type"].startswith("tool.")] == [
+            "tool.call_started", "tool.invocation_started", "tool.invocation_completed",
+            "tool.processing_started", "tool.processing_completed",
+            "tool.processing_started", "tool.processing_completed", "tool.call_completed",
+        ]
     assert any(name.startswith("mcp.network.") for name in names) == ("--trace-network" in flags)
     assert any(name.startswith("mcp.protocol.") for name in names) == ("--trace-protocol" in flags)

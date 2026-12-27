@@ -312,6 +312,7 @@ def test_canonical_route_keeps_results_internal_and_discloses_confirmation(monke
     builder = Mock()
     builder.get_context.return_value = snapshot
     disclosure = Mock()
+    disclosure.allows_passthrough.return_value = True
     disclosure.disclose_payload.return_value = (
         EventView(data={"arguments": {"config": "masked"}}, modified=True) if mode != "block" else EventView()
     )
@@ -329,12 +330,15 @@ def test_canonical_route_keeps_results_internal_and_discloses_confirmation(monke
         manager.get.return_value.invoke_authorized.assert_not_called()
         return
 
-    outcome = execute_canonical_tool(call, events, builder, {}, disclosure=disclosure,
-                                     mcp_servers=servers, mcp_manager=manager)
+    response = json.loads(execute_canonical_tool(
+        call, events, builder, {}, disclosure=disclosure, mcp_servers=servers, mcp_manager=manager,
+    ))
+    outcome = response["value"]
     events.tool_result.assert_not_called()
     if mode in {"invalid_binding", "absent"}:
-        assert outcome.status is Status.REJECTED
-        assert outcome.reason == ("invalid_binding" if mode == "invalid_binding" else "unregistered_tool")
+        assert outcome["execution_status"] == Status.REJECTED
+        assert outcome["execution_reason"] == ("invalid_binding" if mode == "invalid_binding" else "unregistered_tool")
+        assert "source" not in outcome
         manager.get.assert_not_called()
         events.tool_call_started.assert_not_called()
         return
@@ -348,12 +352,13 @@ def test_canonical_route_keeps_results_internal_and_discloses_confirmation(monke
     assert events.tool_invocation_started.call_args.kwargs["sources"] == source
     assert events.tool_call_completed.call_args.kwargs["call_id"] == start["call_id"]
     if mode == "block":
-        assert outcome.reason == "unsafe_confirmation_display"
+        assert outcome["execution_reason"] == "unsafe_confirmation_display"
         confirm.assert_not_called()
         manager.get.return_value.invoke_authorized.assert_not_called()
         return
 
-    assert outcome.status is Status.SUCCESS and outcome.raw_result is not None
+    assert response["success"] and outcome["execution_status"] == Status.SUCCESS
+    assert outcome["result"]["content"] == [{"type": "text", "text": "raw-private-response"}]
     preview = confirm.call_args.args[0].display
     assert "masked" in preview and '"config": "original"' not in preview
     manager.get.return_value.invoke_authorized.assert_called_once_with(("echo", {"config": "original"}))
@@ -401,10 +406,13 @@ def test_canonical_route_preserves_shared_execution_outcomes(monkeypatch, reason
         )
     events = Mock()
     call = ToolCall("test", TOOL, {"data": {"count": 2}})
-    outcome = execute_canonical_tool(call, events, builder, {}, mcp_servers=servers, mcp_manager=manager)
+    response = json.loads(execute_canonical_tool(call, events, builder, {}, mcp_servers=servers, mcp_manager=manager))
+    outcome = response["value"]
 
-    assert outcome.status is expected and outcome.permitted_requests == sent
-    assert outcome.reason == (None if reason == "remote_error" else reason)
+    assert outcome["execution_status"] == expected and outcome["permitted_requests"] == int(sent)
+    assert outcome["execution_reason"] == (None if reason == "remote_error" else reason)
+    assert outcome["remote_effects"] == ("reported" if reason == "remote_error" else "unknown" if sent else "not_sent")
+    assert response["success"] is False
     assert client.invoke_authorized.call_count == int(sent)
     if reason == "request_budget_exceeded":
         manager.invalidate.assert_called_once_with("a__b", client)
@@ -448,3 +456,189 @@ def test_forged_provider_call_history_contains_only_local_rejection(monkeypatch,
     assert "MCP tool execution is unavailable to the provider." in history
     assert "raw-private-response" not in history
     events.tool_invocation_started.assert_not_called()
+
+
+@pytest.mark.parametrize("policy_case", ["default", "passthrough", "sensitive", "custom", "conflict", "injected"])
+@pytest.mark.parametrize("remote_error", [False, True])
+def test_canonical_mcp_admission_preserves_status_and_detached_content(monkeypatch, policy_case, remote_error):
+    from mcp.types import ResourceLink, ToolAnnotations
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+    from eskit.data_policy import DisclosureDestination, PolicyProfile, PolicyRegistry, SourceKind, SourceRef
+    from eskit.events.disclosure import EventDisclosure
+
+    source = SourceRef(SourceKind.MCP_SERVER, "a__b")
+    configured = {"sensitive": "sensitive", "custom": "custom", "conflict": "sensitive",
+                  "passthrough": "passthrough"}.get(policy_case)
+    selections = {source: configured} if configured is not None else {}
+    registry = PolicyRegistry([
+        PolicyProfile("custom", (Mock(side_effect=AssertionError("provider policy pass executed")),),
+                      frozenset({DisclosureDestination.PROVIDER})),
+    ])
+    snapshot, servers, manager = registered(
+        hints=ToolAnnotations(read_only_hint=True), policy="trusted",
+        **({"data_policy": configured} if configured is not None else {}),
+    )
+    if policy_case == "conflict":
+        selections[source] = "passthrough"
+    settings = {source: "sensitive"} if policy_case == "injected" else selections
+    disclosure = EventDisclosure(registry=registry, selections=settings)
+    payload = {"nested": [True, 7, "private-result-content", None]}
+    text = json.dumps(payload)
+    uris = ["custom+fixture://ref/item?k=v#fragment", "https://example.invalid/fixture?key=token#part"]
+    wire_result = CallToolResult(
+        is_error=remote_error, structured_content=payload,
+        content=[TextContent(text=text), *[ResourceLink(uri=uri, name="fixture") for uri in uris],
+                 TextContent(text="plain tail")],
+    )
+    manager.get.return_value.invoke_authorized.return_value = InvocationOutcome(
+        permitted_requests=1, raw_result=wire_result,
+    )
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    events = Mock()
+    confirm = Mock(side_effect=AssertionError("trusted fixture unexpectedly prompted"))
+    monkeypatch.setattr("eskit.ai.mcp_confirmation.confirm_mcp_invocation", confirm)
+    call = ToolCall("request", TOOL, {"data": {"count": 2}})
+    serialized = execute_canonical_tool(
+        call, events, builder, {}, mcp_servers=servers, mcp_manager=manager, disclosure=disclosure,
+        policy_registry=registry, policy_selections=selections,
+    )
+    response = json.loads(serialized)
+    result = response["value"]
+    assert response["success"] is not remote_error
+    assert result["execution_status"] == ("remote_error" if remote_error else "success")
+    assert result["source"] == {"type": "mcp", "server_id": "a__b", "tool_name": "echo"}
+    events.tool_result.assert_not_called()
+    confirm.assert_not_called()
+    if policy_case in {"default", "passthrough"}:
+        assert result["admission_status"] == "admitted"
+        assert result["result"]["structured_content"] == payload
+        blocks = result["result"]["content"]
+        assert [block["type"] for block in blocks] == ["text", "resource_link", "resource_link", "text"]
+        assert blocks[0]["text"] == text and blocks[-1]["text"] == "plain tail"
+        assert [block["uri"] for block in blocks[1:3]] == uris
+        result["result"]["structured_content"]["nested"].clear()
+        assert wire_result.structured_content == payload
+    else:
+        assert result["admission_status"] == "withheld" and result["admission_reason"] == "data_policy_restriction"
+        assert {"result", "processing_reason", "unsupported_content"}.isdisjoint(result)
+        assert "private-result-content" not in serialized and "key=token" not in serialized
+        completion = events.tool_call_completed.call_args.kwargs
+        assert completion["processing_status"] == "blocked" and completion["processing_reason"] == "data_policy_restriction"
+
+
+@pytest.mark.parametrize("restrictive", [False, True])
+def test_unsupported_result_records_only_safe_metadata(restrictive):
+    from mcp.types import ImageContent
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+
+    snapshot, servers, manager = registered(pre_confirmed=["echo"], **({"data_policy": "sensitive"} if restrictive else {}))
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    manager.get.return_value.invoke_authorized.return_value = InvocationOutcome(
+        permitted_requests=1,
+        raw_result=CallToolResult(content=[
+            TextContent(text="hidden-marker"), ImageContent(mime_type="image/png", data="AA=="),
+        ]),
+    )
+    response = execute_canonical_tool(
+        ToolCall("request", TOOL, {"data": {"count": 2}}), Mock(), builder, {},
+        mcp_servers=servers, mcp_manager=manager,
+    )
+    assert "hidden-marker" not in response and "AA==" not in response
+    payload = json.loads(response)
+    assert payload["success"]
+    value = payload["value"]
+    assert value["admission_status"] == "withheld" and "result" not in value
+    if restrictive:
+        assert value["admission_reason"] == "data_policy_restriction"
+        assert "unsupported_content" not in value
+    else:
+        assert value["admission_reason"] == "source_processing_failed"
+        assert value["processing_reason"] == "unsupported_content_type"
+        assert value["unsupported_content"] == {"type": "image", "index": 1}
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("size", "result_size_exceeded"), ("schema", "output_schema_mismatch"), ("invalid", "invalid_content"),
+])
+def test_canonical_mcp_reuses_source_validation_before_admission(case, reason):
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+
+    snapshot, servers, manager = registered(pre_confirmed=["echo"])
+    if case == "schema":
+        definition = snapshot.mcp_definition(TOOL).model_copy(update={"output_schema": {
+            "type": "object", "required": ["expected"],
+        }})
+        snapshot = replace(snapshot, _mcp_definitions={TOOL: definition})
+    if case == "size":
+        servers["a__b"]["max_result_bytes"] = 1
+    raw = CallToolResult(content=[TextContent(text="blocked-source-payload")], structured_content={"present": 1})
+    if case == "invalid":
+        raw = CallToolResult.model_construct(content=[{"type": "unknown"}])
+    manager.get.return_value.invoke_authorized.return_value = InvocationOutcome(permitted_requests=1, raw_result=raw)
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    events = Mock()
+    payload = json.loads(execute_canonical_tool(
+        ToolCall("fixture", TOOL, {"data": {"count": 2}}), events, builder, {},
+        mcp_servers=servers, mcp_manager=manager,
+    ))
+    assert payload["success"]
+    assert payload["value"]["processing_reason"] == reason
+    assert payload["value"]["admission_status"] == "withheld"
+    assert "result" not in payload["value"]
+    events.tool_processing_completed.assert_called_once()
+    assert events.tool_processing_completed.call_args.kwargs["stage"] == "post_invocation"
+
+
+def test_mcp_ai_failure_envelope_does_not_serialize_uncontrolled_diagnostics():
+    from eskit.ai.mcp_ai_response import mcp_execution_to_ai_response
+    from eskit.ai.mcp_execution import MCPExecutionResult
+
+    serialized = mcp_execution_to_ai_response(MCPExecutionResult(
+        Status.INVOCATION_FAILED, reason="fixture-secret", message="fixture-secret",
+        effective_arguments={"secret": "fixture-secret"}, permitted_requests=1,
+    ))
+    assert "fixture-secret" not in serialized
+    outcome = json.loads(serialized)["value"]
+    assert outcome["execution_reason"] == "execution_failed"
+    assert outcome["remote_effects"] == "unknown"
+    assert outcome["admission_status"] == "not_applicable"
+
+
+def test_mcp_ai_admission_fails_closed_for_mismatched_authoritative_source():
+    from eskit.ai.mcp_ai_response import admit_mcp_ai_result, mcp_execution_to_ai_response
+    from eskit.ai.mcp_execution import MCPExecutionResult
+    from eskit.ai.mcp_result import process_mcp_execution_result
+    from eskit.data_policy import SourceKind, SourceRef
+    from eskit.tool_lifecycle import ToolLifecycle
+
+    snapshot, servers, manager = registered()
+    raw = manager.get.return_value.invoke_authorized.return_value.raw_result
+    execution = MCPExecutionResult(Status.SUCCESS, server_id="a__b", remote_tool_name="echo", raw_result=raw)
+    processing = process_mcp_execution_result(execution, snapshot, servers, TOOL)
+    lifecycle = ToolLifecycle(
+        implementation="mcp", source=SourceRef(SourceKind.MCP_SERVER, "wrong-server"), tool_name="echo",
+    )
+    view = admit_mcp_ai_result(processing, execution, servers["a__b"], lifecycle=lifecycle, events=Mock())
+    response = mcp_execution_to_ai_response(execution, view)
+    assert "raw-private-response" not in response
+    payload = json.loads(response)
+    assert payload["success"] and payload["value"]["admission_reason"] == "unresolved_source"
+    assert "source" not in payload["value"]
+
+
+@pytest.mark.parametrize("reason", ["request_not_sent", "stale_registration", "authorization_consumed"])
+def test_mcp_ai_reports_known_non_dispatch_at_client_boundary(reason):
+    from eskit.ai.mcp_ai_response import mcp_execution_to_ai_response
+    from eskit.ai.mcp_execution import MCPExecutionResult
+
+    result = json.loads(mcp_execution_to_ai_response(MCPExecutionResult(
+        Status.REJECTED, reason=reason, failure_stage="client", invocation_attempts=1,
+    )))
+    assert result["value"]["execution_reason"] == reason
+    assert result["value"]["remote_effects"] == "not_sent"
