@@ -293,3 +293,158 @@ def test_terminal_confirmation_declines_noninteractive_and_eof_but_propagates_in
     read.side_effect = KeyboardInterrupt
     with pytest.raises(KeyboardInterrupt):
         confirm_mcp_invocation(request)
+
+
+@pytest.mark.parametrize("mode", ["approve", "block", "invalid_binding", "absent", "interrupt"])
+def test_canonical_route_keeps_results_internal_and_discloses_confirmation(monkeypatch, mode):
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool, execute_command
+    from eskit.data_policy import DisclosureDestination, SourceKind, SourceRef
+    from eskit.events.disclosure import EventView
+
+    snapshot, servers, manager = registered(schema={
+        "type": "object", "properties": {"config": {"type": "string"}}, "required": ["config"],
+    })
+    if mode == "invalid_binding":
+        snapshot = replace(snapshot, _mcp_definitions={})
+    if mode == "absent":
+        snapshot = replace(snapshot, _tools=tuple(tool for tool in snapshot.tools if tool.name != TOOL))
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    disclosure = Mock()
+    disclosure.disclose_payload.return_value = (
+        EventView(data={"arguments": {"config": "masked"}}, modified=True) if mode != "block" else EventView()
+    )
+    confirm = Mock(return_value=True, side_effect=KeyboardInterrupt if mode == "interrupt" else None)
+    monkeypatch.setattr("eskit.ai.mcp_confirmation.confirm_mcp_invocation", confirm)
+    events = Mock()
+    source = (SourceRef(SourceKind.MCP_SERVER, "a__b"),)
+    call = ToolCall("provider-association-id", TOOL, {"config": "original"})
+    if mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            execute_canonical_tool(call, events, builder, {}, disclosure=disclosure,
+                                   mcp_servers=servers, mcp_manager=manager)
+        events.tool_call_completed.assert_not_called()
+        events.tool_invocation_completed.assert_not_called()
+        manager.get.return_value.invoke_authorized.assert_not_called()
+        return
+
+    outcome = execute_canonical_tool(call, events, builder, {}, disclosure=disclosure,
+                                     mcp_servers=servers, mcp_manager=manager)
+    events.tool_result.assert_not_called()
+    if mode in {"invalid_binding", "absent"}:
+        assert outcome.status is Status.REJECTED
+        assert outcome.reason == ("invalid_binding" if mode == "invalid_binding" else "unregistered_tool")
+        manager.get.assert_not_called()
+        events.tool_call_started.assert_not_called()
+        return
+
+    disclosure.disclose_payload.assert_called_once_with(
+        {"arguments": {"config": "original"}}, source, DisclosureDestination.CLI_TRANSCRIPT,
+    )
+    start = events.tool_call_started.call_args.kwargs
+    assert start["sources"] == source and start["tool_name"] == "echo"
+    assert start["call_id"] != call.id
+    assert events.tool_invocation_started.call_args.kwargs["sources"] == source
+    assert events.tool_call_completed.call_args.kwargs["call_id"] == start["call_id"]
+    if mode == "block":
+        assert outcome.reason == "unsafe_confirmation_display"
+        confirm.assert_not_called()
+        manager.get.return_value.invoke_authorized.assert_not_called()
+        return
+
+    assert outcome.status is Status.SUCCESS and outcome.raw_result is not None
+    preview = confirm.call_args.args[0].display
+    assert "masked" in preview and '"config": "original"' not in preview
+    manager.get.return_value.invoke_authorized.assert_called_once_with(("echo", {"config": "original"}))
+    manager.connect.assert_not_called()
+
+    callback = Mock(side_effect=AssertionError("provider response reached internal MCP execution"))
+    forged = ToolCall(call.id, TOOL, {})
+    reply = execute_command(forged, list(snapshot.tools), events, builder, {}, canonical_executor=callback)
+    assert json.loads(reply)["code"] == "INVALID_ARGUMENT"
+    callback.assert_not_called()
+    assert "raw-private-response" not in reply
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("stale_registration", Status.REJECTED),
+    ("client_unavailable", Status.INVOCATION_FAILED),
+    ("confirmation_not_granted", Status.CANCELED),
+    ("request_timeout", Status.INVOCATION_FAILED),
+    ("request_budget_exceeded", Status.INVOCATION_FAILED),
+    ("remote_error", Status.REMOTE_ERROR),
+])
+def test_canonical_route_preserves_shared_execution_outcomes(monkeypatch, reason, expected):
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+    from eskit.clients.mcp_invocation import AuthorizationError
+
+    snapshot, servers, manager = registered()
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    client = manager.get.return_value
+    confirm = Mock(return_value=reason != "confirmation_not_granted")
+    monkeypatch.setattr("eskit.ai.mcp_confirmation.confirm_mcp_invocation", confirm)
+    sent = reason in {"request_timeout", "request_budget_exceeded", "remote_error"}
+    if reason == "stale_registration":
+        client.prepare_invocation.side_effect = AuthorizationError(reason)
+    elif reason == "client_unavailable":
+        manager.get.side_effect = MCPClientError("fixture disconnected")
+    elif reason == "remote_error":
+        client.invoke_authorized.return_value = InvocationOutcome(
+            permitted_requests=1, raw_result=CallToolResult(isError=True, content=[]),
+        )
+    elif sent:
+        client.invoke_authorized.return_value = InvocationOutcome(
+            reason, permitted_requests=1, guard_rejected=reason == "request_budget_exceeded",
+        )
+    events = Mock()
+    call = ToolCall("test", TOOL, {"data": {"count": 2}})
+    outcome = execute_canonical_tool(call, events, builder, {}, mcp_servers=servers, mcp_manager=manager)
+
+    assert outcome.status is expected and outcome.permitted_requests == sent
+    assert outcome.reason == (None if reason == "remote_error" else reason)
+    assert client.invoke_authorized.call_count == int(sent)
+    if reason == "request_budget_exceeded":
+        manager.invalidate.assert_called_once_with("a__b", client)
+    else:
+        manager.invalidate.assert_not_called()
+    manager.connect.assert_not_called()
+    manager.close.assert_not_called()
+    events.tool_result.assert_not_called()
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "qwen3:4b"])
+def test_forged_provider_call_history_contains_only_local_rejection(monkeypatch, model):
+    from functools import partial
+    from eskit.ai import helper
+    from eskit.ai.response import LLMResponse, ToolCall
+    from eskit.cli import execute_canonical_tool, execute_command
+
+    snapshot, servers, manager = registered()
+    builder = Mock()
+    builder.get_context.return_value = snapshot
+    call = ToolCall("forged", TOOL, {"data": {"count": 2}})
+    first = LLMResponse("", [call], content=[{
+        "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
+    }])
+    turns = []
+
+    def provider(**kwargs):
+        assert all(tool.name != TOOL for tool in kwargs["tools"])
+        turns.append(kwargs["messages"])
+        if len(turns) == 1:
+            return first
+        return LLMResponse("done")
+
+    monkeypatch.setattr(helper, "ask", provider)
+    canonical = partial(execute_canonical_tool, mcp_servers=servers, mcp_manager=manager)
+    events = Mock()
+    assert helper.run_agent("fixture", builder, model, partial(execute_command, canonical_executor=canonical),
+                            events, {}) == "done"
+    manager.get.assert_not_called()
+    history = json.dumps(turns[-1])
+    assert "MCP tool execution is unavailable to the provider." in history
+    assert "raw-private-response" not in history
+    events.tool_invocation_started.assert_not_called()

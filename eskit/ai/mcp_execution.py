@@ -115,6 +115,7 @@ def execute_mcp_tool(
     events: EventEmitter | None = None,
     disclosure_selections: Mapping[SourceRef, str] | None = None,
     disclosure_registry=None,
+    preview_disclosure: EventDisclosure | None = None,
     progress: bool = False,
 ) -> MCPExecutionResult:
     if lifecycle is None:
@@ -134,6 +135,7 @@ def execute_mcp_tool(
     result = _execute_mcp_tool(context, servers, manager, tool_name, arguments,
                                confirm=confirm, lifecycle=lifecycle, events=events,
                                disclosure_selections=disclosure_selections, disclosure_registry=disclosure_registry,
+                               preview_disclosure=preview_disclosure,
                                progress=ProgressCollector(started) if progress else None)
     events.tool_invocation_completed(
         call_id=lifecycle.call_id, server_id=lifecycle.server_id, tool_name=lifecycle.tool_name,
@@ -165,6 +167,7 @@ def _execute_mcp_tool(
     events: EventEmitter,
     disclosure_selections: Mapping[SourceRef, str] | None,
     disclosure_registry,
+    preview_disclosure: EventDisclosure | None,
     progress: ProgressCollector | None,
 ) -> MCPExecutionResult:
     binding = context.bindings.get(tool_name)
@@ -260,7 +263,7 @@ def _execute_mcp_tool(
     if decision.required:
         destructive = decision.reason == "destructive_hint"
         try:
-            disclosure = EventDisclosure(
+            disclosure = preview_disclosure if preview_disclosure is not None else EventDisclosure(
                 registry=disclosure_registry, selections=disclosure_selections,
                 sensitive_headers={lifecycle.source: mcp_header_names(server)},
             )

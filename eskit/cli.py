@@ -1106,7 +1106,126 @@ def _context_activation_summary(outcomes):
     return summary
 
 
+def _reject_ai_tool(tool_call, events, message):
+    events.tool_call(tool_call.name, {})
+    response = result_to_ai_response(Result.fail(ResultCode.INVALID_ARGUMENT, message))
+    events.tool_result(tool_call.name, response)
+    return response
+
+
+def _has_ai_configuration_override(arguments):
+    return any(
+        name == "config" or name.startswith("-c")
+        or (name.startswith("--c") and "--config".startswith(name.partition("=")[0]))
+        for name in arguments
+    )
+
+
 def execute_command(
+    tool_call: ToolCall, tools, events: EventEmitter, context_builder, options: AgentOptions,
+    *, disclosure: EventDisclosure | None = None, session_config: Config | None = None,
+    canonical_executor=None,
+):
+    """Dispatch a provider response only through the tools offered for that turn."""
+    if tool_call is None:
+        return None
+    if _has_ai_configuration_override(tool_call.arguments):
+        return _reject_ai_tool(tool_call, events, "Configuration is controlled by the AI session.")
+    if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
+        return _reject_ai_tool(tool_call, events, "MCP tool execution is unavailable to the provider.")
+    if not any(tool.name == tool_call.name for tool in tools):
+        return _reject_ai_tool(tool_call, events, "Tool was not offered for this turn.")
+    if canonical_executor is not None:
+        snapshot = context_builder.get_context()
+        if not any(tool.name == tool_call.name for tool in snapshot.provider_tools):
+            return _reject_ai_tool(tool_call, events, "Tool is unavailable to the provider.")
+        return canonical_executor(tool_call, events, context_builder, options)
+    return _execute_local_ai_tool(
+        tool_call, tools, events, context_builder, options, disclosure=disclosure, session_config=session_config,
+    )
+
+
+def execute_canonical_tool(
+    tool_call: ToolCall, events: EventEmitter, context_builder, options: AgentOptions,
+    *, disclosure: EventDisclosure | None = None, session_config: Config | None = None,
+    mcp_servers=None, mcp_manager=None, policy_registry=None, policy_selections=None,
+):
+    """Execute an internal canonical call against the latest session snapshot."""
+    from eskit.ai.context import MCP_TOOL_PREFIX
+    from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus
+
+    snapshot = context_builder.get_context()
+    name = tool_call.name
+    binding = snapshot.bindings.get(name)
+    tools = snapshot.tools
+    registered = any(tool.name == name for tool in tools)
+    if binding is not None or name.startswith(MCP_TOOL_PREFIX):
+        if not registered:
+            return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="unregistered_tool", failure_stage="input")
+        if binding is None:
+            return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="invalid_binding", failure_stage="input")
+        return _execute_canonical_mcp(
+            tool_call, snapshot, binding, events, mcp_servers or {}, mcp_manager,
+            disclosure=disclosure, policy_registry=policy_registry, policy_selections=policy_selections,
+        )
+    if not registered:
+        return _reject_ai_tool(tool_call, events, "Tool is not registered.")
+    return _execute_local_ai_tool(
+        tool_call, tools, events, context_builder, options, disclosure=disclosure, session_config=session_config,
+    )
+
+
+def _execute_canonical_mcp(
+    tool_call, snapshot, binding, events, servers, manager, *, disclosure, policy_registry, policy_selections,
+):
+    from eskit.ai.mcp_confirmation import confirm_mcp_invocation
+    from eskit.ai.mcp_execution import MCPExecutionResult, MCPExecutionStatus, execute_mcp_tool
+    from eskit.tool_lifecycle import ToolLifecycle, elapsed_ms
+
+    definition = snapshot.mcp_definition(tool_call.name)
+    if definition is None or definition.name != binding.remote_tool_name or binding.registration is None:
+        return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="invalid_binding", failure_stage="input")
+    server = servers.get(binding.server_id)
+    entry = snapshot.external_overview.get(binding.server_id, {})
+    if (
+        server is None or server.get("enabled", True) is not True
+        or entry.get("metadata", {}).get("context") != server.get("context")
+        or server.get("context") not in snapshot.active_contexts
+    ):
+        return MCPExecutionResult(MCPExecutionStatus.REJECTED, reason="ineligible_server", failure_stage="input")
+    if manager is None:
+        return MCPExecutionResult(
+            MCPExecutionStatus.INVOCATION_FAILED, server_id=binding.server_id,
+            remote_tool_name=binding.remote_tool_name, reason="client_unavailable", failure_stage="authorization",
+        )
+
+    lifecycle = ToolLifecycle(
+        implementation="mcp", source=SourceRef(SourceKind.MCP_SERVER, binding.server_id),
+        tool_name=binding.remote_tool_name,
+    )
+    identity = dict(
+        call_id=lifecycle.call_id, implementation=lifecycle.implementation, server_id=lifecycle.server_id,
+        tool_name=lifecycle.tool_name, sources=lifecycle.sources,
+    )
+    events.tool_call_started(**identity)
+    result = execute_mcp_tool(
+        snapshot, servers, manager, tool_call.name, tool_call.arguments,
+        confirm=lambda request: confirm_mcp_invocation(request, output=sys.stderr),
+        lifecycle=lifecycle, events=events, disclosure_registry=policy_registry,
+        disclosure_selections=policy_selections, preview_disclosure=disclosure,
+    )
+    exit_class = {
+        MCPExecutionStatus.SUCCESS: "success",
+        MCPExecutionStatus.CANCELED: "canceled",
+    }.get(result.status, "failure")
+    events.tool_call_completed(
+        **identity, exit_class=exit_class, execution_status=result.status.value,
+        cleanup_reason=result.cleanup_reason, duration_ms=elapsed_ms(lifecycle.started),
+    )
+    return result
+
+
+def _execute_local_ai_tool(
     tool_call: ToolCall,
     tools,
     events: EventEmitter,
@@ -1118,25 +1237,8 @@ def execute_command(
 ):
 
     if tool_call:
-        if any(
-            name == "config" or name.startswith("-c")
-            or (name.startswith("--c") and "--config".startswith(name.partition("=")[0]))
-            for name in tool_call.arguments
-        ):
-            events.tool_call(tool_call.name, {})
-            response = result_to_ai_response(Result.fail(
-                ResultCode.INVALID_ARGUMENT, "Configuration is controlled by the AI session.",
-            ))
-            events.tool_result(tool_call.name, response)
-            return response
-
-        if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
-            events.tool_call(tool_call.name, {})
-            response = result_to_ai_response(Result.fail(
-                ResultCode.INVALID_ARGUMENT, "MCP tool execution is unavailable in this version."
-            ))
-            events.tool_result(tool_call.name, response)
-            return response
+        if _has_ai_configuration_override(tool_call.arguments):
+            return _reject_ai_tool(tool_call, events, "Configuration is controlled by the AI session.")
 
         if tool_call.name in {"ask_user", "wait_tool", "add_context"}:
             events.tool_call(tool_call.name, tool_call.arguments)
@@ -1293,8 +1395,8 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
             raise ConfigError(f"{flag} requires --trace.")
         app_context = load_command_context(args, policy_registry=policies)
         mcp_servers = parse_mcp_servers(app_context.config, NATIVE_CONTEXTS, policy_registry=policies)
-        selections = data_policy_selections(app_context.config, policies)
-        if selections and event_disclosure is not None:
+        policy_selections = data_policy_selections(app_context.config, policies)
+        if policy_selections and event_disclosure is not None:
             raise ConfigError("Configured data policies cannot be combined with an injected event disclosure.")
         mcp_contexts = {server["context"]: name for name, server in mcp_servers.items()}
         enabled = frozenset(server["context"] for server in mcp_servers.values() if server["enabled"])
@@ -1305,7 +1407,7 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
     registry = EventRegistry()
     bus = EventBus()
     disclosure = event_disclosure if event_disclosure is not None else EventDisclosure(
-        registry=policies, selections=selections,
+        registry=policies, selections=policy_selections,
         sensitive_headers={SourceRef(SourceKind.MCP_SERVER, name): mcp_header_names(server)
                            for name, server in mcp_servers.items()},
     )
@@ -1391,6 +1493,8 @@ def cmd_ai(args, *, event_disclosure: EventDisclosure | None = None, policy_regi
             return _run_ai_session(
                 args, app_context, command_ir, builder, events, disclosure=disclosure,
                 startup_context_activation=_context_activation_summary(outcomes) if startup_failed else None,
+                mcp_servers=mcp_servers, mcp_manager=manager,
+                policy_registry=policies, policy_selections=policy_selections,
             )
     except _StartupContextFailure as error:
         for note in getattr(error, "__notes__", ()):
@@ -1439,6 +1543,7 @@ def _disclosed_ai_catalog(compiled, disclosure):
 
 def _run_ai_session(
     args, app_context, command_ir, builder, event_emitter, *, disclosure, startup_context_activation=None,
+    mcp_servers=None, mcp_manager=None, policy_registry=None, policy_selections=None,
 ):
     compiled = builder.get_context()
     optimized_command_ir = compiled.command_ir
@@ -1502,7 +1607,13 @@ def _run_ai_session(
         question=args.question,
         model=args.model,
         context_builder=builder,
-        executor=partial(execute_command, disclosure=disclosure, session_config=app_context.config),
+        executor=partial(
+            execute_command, canonical_executor=partial(
+                execute_canonical_tool, disclosure=disclosure, session_config=app_context.config,
+                mcp_servers=mcp_servers, mcp_manager=mcp_manager,
+                policy_registry=policy_registry, policy_selections=policy_selections,
+            ),
+        ),
         events=event_emitter,
         options=options,
     )

@@ -11,6 +11,7 @@ import pytest
 
 from eskit.ai.context import ContextToolBuilder, NATIVE_CONTEXTS, NativeContextLoader
 from eskit.ai.response import ToolCall
+from eskit.ai.tool import ToolDefinition
 from eskit.cli import build_parser, describe_parser, execute_command
 from eskit.exit_code import ExitCode
 from eskit.render.mcp import render_data
@@ -234,7 +235,10 @@ def test_cli_only_commands_are_excluded_from_ir_exports_and_dispatch(monkeypatch
     monkeypatch.setattr(eskit.ai.tool, "to_argparse", dispatch)
     events = Mock()
     for tool_name in ("mcp_list", "synthetic_alias"):
-        response = execute_command(ToolCall(id="id", name=tool_name, arguments={}), [], events, None, {})
+        response = execute_command(
+            ToolCall(id="id", name=tool_name, arguments={}), [ToolDefinition(tool_name, "", {})],
+            events, None, {}, session_config={},
+        )
         assert not json.loads(response)["success"]
     command.assert_not_called()
     dispatch.assert_called_once()

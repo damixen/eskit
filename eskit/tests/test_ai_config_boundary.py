@@ -5,6 +5,7 @@ import pytest
 
 from eskit.ai.context import ActivationStatus, ContextToolBuilder, NativeContextLoader
 from eskit.ai.response import ToolCall
+from eskit.ai.tool import ToolDefinition
 from eskit.cli import build_parser, describe_parser, execute_command
 from eskit.events.ai_cli_listener import AICLIListener
 from eskit.events.ai_tracer import AITracer
@@ -64,7 +65,8 @@ def test_config_option_in_translated_cli_tokens_cannot_run(tmp_path, monkeypatch
     bus.subscribe(AICLIListener(verbose=True))
     bus.subscribe(AITracer(bus.flow_id, trace))
     result = execute_command(ToolCall("test", "cat", {"kind": "index", "fields": tokens}),
-                             [], EventEmitter(bus), None, {}, session_config={"hosts": []})
+                             [ToolDefinition("cat", "", {})], EventEmitter(bus), None, {},
+                             session_config={"hosts": []})
     response = json.loads(result)
     assert response["code"] == "INVALID_ARGUMENT"
     assert response["message"] == "Invalid arguments for native AI dispatch."

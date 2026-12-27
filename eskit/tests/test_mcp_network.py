@@ -171,3 +171,53 @@ def test_network_headers_use_sensitive_disclosure(tmp_path, monkeypatch):
     requests = [row["data"] for line in trace.read_text().splitlines()
                 if (row := json.loads(line))["type"] == "mcp.network.request"]
     assert requests and all(row["headers"]["accept"] == "[REDACTED]" for row in requests)
+
+
+@pytest.mark.parametrize("flags", [(), ("--trace-network",), ("--trace-protocol",),
+                                    ("--trace-network", "--trace-protocol")])
+def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monkeypatch, flags):
+    from eskit import cli
+    from eskit.ai import helper
+    from eskit.ai.mcp_execution import MCPExecutionStatus
+    from eskit.ai.response import ToolCall
+    from eskit.tests.test_mcp_controlled_invocation import ID, Wire
+
+    wire = Wire()
+    path = config_path(tmp_path, pre_confirmed=["echo"])
+    trace = tmp_path / "ai-route.jsonl"
+
+    def synthetic_agent(*, context_builder, executor, events, options, **kwargs):
+        tools = context_builder.get_context().provider_tools
+        assert not wire.clients
+        activation = executor(ToolCall("activation", "add_context", {"contexts": ["telemetry"]}),
+                              tools, events, context_builder, options)
+        assert json.loads(activation)["loaded_contexts"] == ["telemetry"]
+        snapshot = context_builder.get_context()
+        alias, = snapshot.bindings
+        assert alias not in {tool.name for tool in snapshot.provider_tools}
+        for index in range(2):
+            call = ToolCall(str(index), alias, {"value": "synthetic-argument"})
+            outcome = executor.keywords["canonical_executor"](call, events, context_builder, options)
+            assert outcome.status is MCPExecutionStatus.SUCCESS
+            assert outcome.permitted_requests == 1 and outcome.server_id == ID
+            assert not wire.clients[0].is_closed
+        forged = executor(call, snapshot.provider_tools, events, context_builder, options)
+        assert json.loads(forged)["code"] == "INVALID_ARGUMENT"
+
+    monkeypatch.setattr(helper, "run_agent", synthetic_agent)
+    args = build_parser().parse_args([
+        "ai", "synthetic", "--config", str(path), "--host", "test",
+        "--trace", "--trace-path", str(trace), *flags,
+    ])
+    with wire.manager(monkeypatch):
+        assert cli.cmd_ai(args) == 0
+
+    assert len(wire.clients) == wire.methods.count("tools/list") == 1
+    assert len(wire.calls) == 2 and wire.clients[0].is_closed
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    names = [row["type"] for row in rows]
+    assert names.count("tool.call_started") == names.count("tool.call_completed") == 2
+    assert names.count("tool.invocation_started") == names.count("tool.invocation_completed") == 2
+    assert "tool.processing_started" not in names
+    assert any(name.startswith("mcp.network.") for name in names) == ("--trace-network" in flags)
+    assert any(name.startswith("mcp.protocol.") for name in names) == ("--trace-protocol" in flags)

@@ -12,6 +12,7 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 | OBS-006 | Observability | Network failure coverage | Limitation | Deferred |
 | OBS-007 | Observability | HTTP body observation boundaries | Investigation | Deferred |
 | OBS-008 | Observability | Shared native command lifecycle observation | Architecture | Deferred |
+| OBS-009 | Observability | Extended network observability across ESKit transports | Investigation | Needs Investigation |
 | SEC-001 | Data policy and security | Operational diagnostic redaction | Limitation | Proposed |
 | SEC-002 | Data policy and security | Actionable human-readable failure output | Enhancement | Proposed |
 | SEC-003 | Data policy and security | Disclosure coverage across destinations | Architecture | Needs Investigation |
@@ -36,6 +37,8 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 - **OBS-006 — Network failure coverage.** Hook-based tracing reports HTTP request errors that reach ESKit, while some are handled by the SDK or never produce response headers. Review which additional failure and termination signals are authoritative and worth exposing. Related to OBS-005. Related: 0098, 0099.
 - **OBS-007 — HTTP body observation boundaries.** Network tracing captures metadata. MCP protocol capture covers a different representation and is not a general HTTP body record. If a concrete diagnostic need arises, investigate bounded partial or encoded representations and separate disclosure rules without a competing reader. Related to OBS-005 and SEC-003. Related: 0070, 0097, 0098.
 - **OBS-008 — Shared native command lifecycle observation.** Standalone MCP traces cover instrumented operations. Command-level start and completion, and wider native execution migration, were deferred to avoid MCP-only command contracts. Revisit with shared CLI and tool lifecycle semantics. Related: 0055, 0069.
+
+- **OBS-009 — Extended network observability across ESKit transports.** Investigate extending HTTP observation to Elasticsearch REST operations and potentially LLM provider requests. Assess transport compatibility, reusable event contracts, authoritative provenance, disclosure, and session trace configuration. Related: 0098, 0109.
 
 ## Data policy and security
 

@@ -171,13 +171,14 @@ def test_fabricated_mcp_tool_call_is_rejected_before_native_dispatch(monkeypatch
     call = ToolCall(id="test", name="mcp__first__echo", arguments={"message": "example"})
     result = json.loads(execute_command(call, [], events, Mock(), {}))
     assert not result["success"]
-    assert "MCP tool execution is unavailable" in result["message"]
+    assert "MCP tool execution is unavailable to the provider" in result["message"]
     dispatch.assert_not_called()
     events.tool_call.assert_called_once_with(call.name, {})
 
 
 def test_executor_reports_failed_and_blocked_contexts():
     from eskit.ai.context import ActivationStatus, ContextActivation
+    from eskit.ai.tool import ToolDefinition
 
     builder = Mock()
     builder.add_context.side_effect = [
@@ -187,7 +188,9 @@ def test_executor_reports_failed_and_blocked_contexts():
     ]
     call = ToolCall(id="test", name="add_context",
                     arguments={"contexts": ["second", "first", "cat", "second"]})
-    payload = json.loads(execute_command(call, [], Mock(), builder, {}))
+    payload = json.loads(execute_command(
+        call, [ToolDefinition("add_context", "", {})], Mock(), builder, {},
+    ))
     assert payload["loaded_contexts"] == ["cat"]
     assert payload["failed_contexts"] == [{
         "context": "first",
