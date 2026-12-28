@@ -9,6 +9,7 @@ from typing import Any
 from pathlib import Path
 from venv import logger
 from dataclasses import dataclass
+from contextlib import suppress
 from copy import deepcopy
 from functools import partial
 from eskit.core.host import get_current_host_name
@@ -1162,6 +1163,7 @@ def execute_canonical_tool(
     tool_call: ToolCall, events: EventEmitter, context_builder, options: AgentOptions,
     *, disclosure: EventDisclosure | None = None, session_config: Config | None = None,
     mcp_servers=None, mcp_manager=None, policy_registry=None, policy_selections=None,
+    model_sources: tuple[SourceRef, ...] = (),
 ):
     """Execute an internal canonical call against the latest session snapshot."""
     from eskit.ai.context import MCP_TOOL_PREFIX
@@ -1184,6 +1186,7 @@ def execute_canonical_tool(
         return _reject_ai_tool(tool_call, events, "Tool is not registered.")
     return _execute_local_ai_tool(
         tool_call, tools, events, context_builder, options, disclosure=disclosure, session_config=session_config,
+        model_sources=model_sources,
     )
 
 
@@ -1268,26 +1271,47 @@ def _execute_local_ai_tool(
     *,
     disclosure: EventDisclosure | None = None,
     session_config: Config | None = None,
+    model_sources: tuple[SourceRef, ...] = (),
 ):
 
     if tool_call:
         if _has_ai_configuration_override(tool_call.arguments):
             return _reject_ai_tool(tool_call, events, "Configuration is controlled by the AI session.")
 
-        if tool_call.name in {"ask_user", "wait_tool", "add_context"}:
+        if tool_call.name in {"wait_tool", "add_context"}:
             events.tool_call(tool_call.name, tool_call.arguments)
         ai_ret = None
         sources = ()
         if tool_call.name == "ask_user":
-            question = tool_call.arguments["question"]
-            events.user_input_requested(question)
-            prompt = question + "\n> "
-            if disclosure is not None and not disclosure.allows_legacy_transcript():
-                prompt = "Input requested.\n> "
-            answer = input(prompt)
-            events.user_input_received(answer)
-            ret = {"success": True, "code": "SUCCESS", "message": "", "value": answer}
-            ai_ret = answer
+            # Input owns the prompt. Observers can fail independently of the interaction.
+            with suppress(Exception):
+                events.tool_call(tool_call.name, tool_call.arguments)
+            question = tool_call.arguments.get("question")
+            from eskit.render.mcp import terminal_text
+            from eskit.sensitive_data import MARKER
+
+            if isinstance(question, str):
+                with suppress(Exception):
+                    events.user_input_requested(question, sources=model_sources)
+                if disclosure is not None:
+                    view = disclosure.disclose_payload(
+                        {"message": question}, model_sources, DisclosureDestination.CLI_TRANSCRIPT,
+                    )
+                    question = (view.data or {}).get("message")
+            if not isinstance(question, str) or question.strip() in {"", MARKER}:
+                message = "The question could not be displayed. No input was collected."
+                with suppress(Exception):
+                    events.tool_result(
+                        tool_call.name, {"code": "OPERATION_BLOCKED", "message": message},
+                        sources=INDEPENDENT_SOURCES,
+                    )
+                return result_to_ai_response(Result.fail(ResultCode.OPERATION_BLOCKED, message))
+            ai_ret = input(terminal_text(question, multiline=True) + "\n> ")
+            with suppress(Exception):
+                events.user_input_received(ai_ret)
+            with suppress(Exception):
+                events.tool_result(tool_call.name, ai_ret)
+            return ai_ret
         elif tool_call.name == "wait_tool":
             duration = tool_call.arguments["duration"]
             events.function_call_started("wait", "core", tool_call.arguments)
@@ -1595,7 +1619,7 @@ def _run_ai_session(
 
     client = {"version": __version__, **get_git_info()}
 
-    from eskit.ai.helper import run_agent
+    from eskit.ai.helper import llm_sources, run_agent
     from eskit.ai.options import AgentOptions
 
     model_config = {}
@@ -1646,6 +1670,7 @@ def _run_ai_session(
                 execute_canonical_tool, disclosure=disclosure, session_config=app_context.config,
                 mcp_servers=mcp_servers, mcp_manager=mcp_manager,
                 policy_registry=policy_registry, policy_selections=policy_selections,
+                model_sources=llm_sources(args.model),
             ),
         ),
         events=event_emitter,

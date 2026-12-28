@@ -316,3 +316,90 @@ def test_ai_native_commands_share_validated_snapshot_and_isolate_nested_mutation
     assert loader.call_count == 1
     assert loader.call_args.args[0] == str(path)
     no_connection.assert_not_called()
+
+
+@pytest.mark.parametrize("model, provider", [("claude-sonnet-4-6", "anthropic"), ("qwen3:4b", "ollama")])
+@pytest.mark.parametrize("server_enabled", [False, True])
+def test_llm_question_and_final_answer_survive_unrelated_policy(
+    tmp_path, monkeypatch, capsys, model, provider, server_enabled,
+):
+    from anthropic.types import Message
+    from ollama import ChatResponse
+    from eskit.ai import helper_anthropic, helper_ollama
+    from eskit.events.bus import EventBus
+    from eskit.events.external_listener import ExternalEventListener
+
+    path = config_file(tmp_path, {
+        "hosts": [HOST],
+        "mcp_servers": {ID: {**SERVER, "data_policy": "sensitive", "enabled": server_enabled}},
+    })
+    trace = tmp_path / "llm.jsonl"
+    question, answer, final = "Which fixture?", "operator-private-fixture", "Model final fixture."
+    seen = []
+    subscribe = EventBus.subscribe
+
+    def collect(bus, listener):
+        subscribe(bus, listener)
+        if not seen:
+            external = ExternalEventListener(
+                lambda kind, view: seen.append((kind, view)),
+                disclosure=listener.disclosure,
+            )
+            subscribe(bus, external)
+            seen.append(("subscribed", None))
+
+    monkeypatch.setattr(EventBus, "subscribe", collect)
+    connect = Mock(side_effect=AssertionError("unrequested MCP server must not connect"))
+    monkeypatch.setattr("eskit.clients.mcp_client_manager.MCPClientManager.connect", connect)
+    def input_stub(prompt):
+        print(prompt, end="")
+        return answer
+
+    read = Mock(side_effect=input_stub)
+    monkeypatch.setattr("builtins.input", read)
+    if provider == "anthropic":
+        def reply(content):
+            return Message(id="fixture", model=model, role="assistant", type="message", content=content,
+                           usage={"input_tokens": 1, "output_tokens": 1})
+        final_reply = reply([{"type": "text", "text": final}])
+        if server_enabled:
+            # Simulate mixed SDK content without letting an unrelated policy disclose the whole envelope.
+            final_reply.content.append(SimpleNamespace(type="web_search_tool_result"))
+        send = Mock(side_effect=[
+            reply([{"type": "tool_use", "id": "call", "name": "ask_user", "input": {"question": question}}]),
+            final_reply,
+        ])
+        monkeypatch.setattr(helper_anthropic, "load_dotenv", Mock())
+        monkeypatch.setattr(helper_anthropic, "Anthropic", lambda **_: SimpleNamespace(messages=SimpleNamespace(
+            create=send, count_tokens=lambda **_: SimpleNamespace(input_tokens=1),
+        )))
+    else:
+        def reply(content, calls=None):
+            return ChatResponse(message={"role": "assistant", "content": content, "tool_calls": calls},
+                                prompt_eval_count=1, eval_count=1)
+        monkeypatch.setattr(helper_ollama.ollama, "chat", Mock(side_effect=[
+            reply("", [{"function": {"name": "ask_user", "arguments": {"question": question}}}]),
+            reply(final),
+        ]))
+
+    assert ai_cli(path, trace, None, "--model", model) == ExitCode.SUCCESS
+    connect.assert_not_called()
+    read.assert_called_once_with(question + "\n> ")
+    out = capsys.readouterr().out
+    assert out.count(final) == 1
+    assert out.count(question) == 1
+    assert "Input requested." not in out
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    by_type = {row["type"]: row for row in rows}
+    assert by_type["ai.final_response"]["data"] == {"response": final}
+    assert by_type["ai.user_input_requested"]["data"] == {"message": question}
+    response = by_type["ai.llm_response"]
+    if provider == "anthropic" and server_enabled:
+        assert response["disclosure"]["reason"] == "unresolved_source"
+    else:
+        assert response["data"]["stop_reason"] == "final_response"
+    assert by_type["ai.user_input_received"]["disclosure"]["reason"] == "unresolved_source"
+    assert by_type["ai.llm_prompt"]["disclosure"]["reason"] == "unresolved_source"
+    assert answer not in trace.read_text()
+    assert any(kind == "ai.final_response" and view.data == {"response": final} for kind, view in seen)
+    assert any(kind == "ai.user_input_requested" and view.data == {"message": question} for kind, view in seen)

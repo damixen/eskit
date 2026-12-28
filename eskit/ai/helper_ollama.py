@@ -7,6 +7,11 @@ from eskit.ai.usage import get_usage_ollama
 from eskit.ai.options import AgentOptions
 from eskit.ai.prompt import EXTERNAL_CAPABILITY_INSTRUCTIONS, build_system_prompt
 
+from eskit.data_policy import SourceKind, SourceRef
+
+LLM_SOURCE = SourceRef(SourceKind.LLM, "ollama")
+
+
 AGENT_INSTRUCTIONS = """
 You are ESKit AI, an assistant that helps users inspect and manage
 Elasticsearch resources using the ESKit command-line toolkit.
@@ -274,7 +279,7 @@ def ask(
         content=ollama_message.content,
     )
 
-    events.llm_response(response=res, stop_reason=stop_reason, usage=usage)
+    events.llm_response(response=res, stop_reason=stop_reason, usage=usage, sources=(LLM_SOURCE,))
 
     return res
 

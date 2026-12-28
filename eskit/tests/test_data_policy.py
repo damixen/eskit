@@ -105,3 +105,21 @@ def test_provenance_requires_an_explicit_unknown_or_known_source():
         SourceRef(SourceKind.HOST)
     with pytest.raises(ValueError):
         SourceRef(SourceKind.UNKNOWN, "fixture")
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "ollama"])
+def test_llm_source_does_not_inherit_restrictive_mcp_selection(provider):
+    from eskit.events.disclosure import EventDisclosure
+
+    server = SourceRef(SourceKind.MCP_SERVER, "fixture")
+    llm = SourceRef(SourceKind.LLM, provider)
+    disclosure = EventDisclosure(selections={server: "sensitive"})
+    data = {"message": "fixture"}
+    for destination in (DisclosureDestination.CLI_TRANSCRIPT, DisclosureDestination.TRACE,
+                        DisclosureDestination.EXTERNAL_LISTENER):
+        assert EventDisclosure().disclose_payload(data, (llm,), destination).passthrough
+        assert disclosure.disclose_payload(data, (llm,), destination).passthrough
+        assert disclosure.disclose_payload(data, (), destination).reason == "unresolved_source"
+        assert disclosure.disclose_payload(data, (llm, server), destination).reason == "unsupported_mixed_sources"
+    with pytest.raises(ValueError):
+        SourceRef(SourceKind.LLM)

@@ -17,6 +17,7 @@ SENSITIVE = "sensitive"
 class SourceKind(StrEnum):
     HOST = "host"
     MCP_SERVER = "mcp_server"
+    LLM = "llm"
     INDEPENDENT = "independent"
     UNKNOWN = "unknown"
 
@@ -29,9 +30,9 @@ class SourceRef:
     def __post_init__(self):
         if not isinstance(self.kind, SourceKind):
             raise ValueError("Invalid disclosure source kind.")
-        if self.kind in (SourceKind.HOST, SourceKind.MCP_SERVER):
+        if self.kind in (SourceKind.HOST, SourceKind.MCP_SERVER, SourceKind.LLM):
             if type(self.source_id) is not str or not self.source_id.strip():
-                raise ValueError("A host or MCP disclosure source requires an ID.")
+                raise ValueError("A host, MCP, or LLM disclosure source requires an ID.")
         elif self.source_id is not None:
             raise ValueError("This disclosure source kind cannot have an ID.")
 
@@ -150,6 +151,9 @@ class PolicyRegistry(Generic[T]):
 
     def _resolve_source(self, source, destination, selections) -> PolicyProfile[T]:
         if source.kind is SourceKind.INDEPENDENT:
+            return self._passthrough
+        if source.kind is SourceKind.LLM:
+            # Temporary until per-provider LLM disclosure policies are configurable.
             return self._passthrough
         profile = self.lookup(selections.get(source, PASSTHROUGH))
         if destination not in profile.destinations:

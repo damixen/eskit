@@ -281,3 +281,82 @@ def test_attempt_budget_skips_unknown_and_blocks_without_preparing_again():
     assert builder.add_context("unavailable").status is ActivationStatus.BLOCKED
     assert loader.load_calls == ["unavailable"] * 3
     assert builder.add_context("synthetic").status is ActivationStatus.LOADED
+
+
+@pytest.mark.parametrize("message", [None, "", "[REDACTED]"])
+def test_unusable_disclosed_question_does_not_read_stdin(monkeypatch, message):
+    import json
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+    from eskit.data_policy import SourceKind, SourceRef
+    from eskit.events.disclosure import EventView
+
+    builder = ContextToolBuilder(NativeContextLoader({"commands": {}}))
+    source = (SourceRef(SourceKind.LLM, "ollama"),)
+    disclosure = Mock()
+    disclosure.disclose_payload.return_value = EventView(data=None if message is None else {"message": message})
+    read = Mock(side_effect=AssertionError("withheld question read stdin"))
+    monkeypatch.setattr("builtins.input", read)
+    events = Mock()
+    result = execute_canonical_tool(ToolCall("call", "ask_user", {"question": "private"}), events, builder, {},
+                                    disclosure=disclosure, model_sources=source)
+    read.assert_not_called()
+    events.user_input_requested.assert_called_once_with("private", sources=source)
+    events.user_input_received.assert_not_called()
+    assert json.loads(result)["code"] == "OPERATION_BLOCKED" and "private" not in result
+
+
+def test_disclosed_question_uses_safe_terminal_text_and_preserves_interrupt(monkeypatch):
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+    from eskit.data_policy import SourceKind, SourceRef
+    from eskit.events.disclosure import EventView
+
+    builder = ContextToolBuilder(NativeContextLoader({"commands": {}}))
+    source = (SourceRef(SourceKind.LLM, "ollama"),)
+    disclosure = Mock()
+    disclosure.disclose_payload.return_value = EventView(data={"message": "Safe\x1b\nQuestion?"}, modified=True)
+    read = Mock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr("builtins.input", read)
+    events = Mock()
+    with pytest.raises(KeyboardInterrupt):
+        execute_canonical_tool(ToolCall("call", "ask_user", {"question": "private"}), events, builder, {},
+                               disclosure=disclosure, model_sources=source)
+    read.assert_called_once_with("Safe\\u001b\nQuestion?\n> ")
+    events.user_input_received.assert_not_called()
+
+
+@pytest.mark.parametrize("subscriber", ["none", "failing", "verbose"])
+def test_ask_user_prompt_is_rendered_once_by_input(monkeypatch, capsys, subscriber):
+    from eskit.ai.response import ToolCall
+    from eskit.cli import execute_canonical_tool
+    from eskit.data_policy import SourceKind, SourceRef
+    from eskit.events.ai_cli_listener import AICLIListener
+    from eskit.events.bus import EventBus
+    from eskit.events.disclosure import EventDisclosure
+    from eskit.events.generated import EventEmitter
+
+    builder = ContextToolBuilder(NativeContextLoader({"commands": {}}))
+    bus = EventBus()
+    failed = Mock(side_effect=RuntimeError("observer failed"))
+    if subscriber == "failing":
+        bus.subscribe(failed)
+    elif subscriber == "verbose":
+        bus.subscribe(AICLIListener(verbose=True))
+
+    def input_stub(prompt):
+        print(prompt, end="")
+        return "fixture answer"
+
+    read = Mock(side_effect=input_stub)
+    monkeypatch.setattr("builtins.input", read)
+    source = (SourceRef(SourceKind.LLM, "ollama"),)
+    restrictive = EventDisclosure(selections={SourceRef(SourceKind.MCP_SERVER, "fixture"): "sensitive"})
+    result = execute_canonical_tool(
+        ToolCall("call", "ask_user", {"question": "Which fixture?"}), EventEmitter(bus), builder, {},
+        disclosure=restrictive, model_sources=source,
+    )
+    assert result == "fixture answer"
+    read.assert_called_once_with("Which fixture?\n> ")
+    assert capsys.readouterr().out.count("Which fixture?") == 1
+    assert failed.call_count == (4 if subscriber == "failing" else 0)

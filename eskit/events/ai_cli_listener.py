@@ -46,7 +46,6 @@ class AICLIListener:
             "ai.llm_prompt": self._prompt,
             "ai.llm_response": self._response,
             "ai.final_response": self._final_response,
-            "ai.user_input_requested": self._user_input_requested,
             "ai.user_input_received": self._user_input_received,
             "ai.function_call_started": self._function_call_started,
             "ai.function_call_completed": self._function_call_completed,
@@ -88,8 +87,10 @@ class AICLIListener:
             print(f"  client: {event.data.get('client', 'unknown')}")
 
     def _final_response(self, event: Event) -> None:
-        # The actual response text is rendered by _response().
-        # Keep this event mostly as a lifecycle marker.
+        text = event.data.get("response")
+        if isinstance(text, str) and text:
+            print("\nAI >>")
+            print(terminal_text(text, multiline=True))
         if self.verbose:
             print("AI flow completed")
 
@@ -126,7 +127,7 @@ class AICLIListener:
             if stop_reason:
                 print(f"  stop_reason: {stop_reason}")
 
-        if response_text:
+        if response_text and event.data.get("stop_reason") != "final_response":
             print()
             print("AI >>")
             print(response_text)
@@ -168,7 +169,7 @@ class AICLIListener:
             print("[trace] AI tool call")
             arguments = event.data.get("arguments")
             
-            if arguments:
+            if arguments and tool != "ask_user":
                 self._print_arguments(arguments)
 
         print()
@@ -185,7 +186,7 @@ class AICLIListener:
             code = result.get("code", "unknown")
             print(f"✓ {tool} ({code})")
 
-            if self.verbose:
+            if self.verbose or (tool == "ask_user" and code == "OPERATION_BLOCKED"):
                 message = result.get("message")
 
                 if message:
@@ -212,13 +213,6 @@ class AICLIListener:
     # ------------------------------------------------------------------
     # User interaction
     # ------------------------------------------------------------------
-
-    def _user_input_requested(self, event: Event) -> None:
-        message = event.data.get("message")
-
-        if message:
-            print()
-            print(f"AI: {message}")
 
     def _user_input_received(self, event: Event) -> None:
         if self.verbose:

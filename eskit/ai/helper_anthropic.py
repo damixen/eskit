@@ -6,9 +6,13 @@ from anthropic import Anthropic
 from eskit.ai.usage import print_usage, get_usage
 from eskit.ai.tool import ToolDefinition
 from eskit.ai.response import LLMResponse, ToolCall
+from eskit.data_policy import SourceKind, SourceRef
 from eskit.events.generated import EventEmitter
 from eskit.ai.options import AgentOptions
 from eskit.ai.prompt import EXTERNAL_CAPABILITY_INSTRUCTIONS, build_system_prompt
+
+LLM_SOURCE = SourceRef(SourceKind.LLM, "anthropic")
+
 
 AGENT_INSTRUCTIONS = """
 You are an AI assistant for ESKit.
@@ -244,7 +248,10 @@ def ask(
 
     res = LLMResponse(tool_calls=tool_calls, text=text, content=response.content)
 
-    events.llm_response(response=res, stop_reason=stop_reason, usage=usage)
+    # Only attribute the full envelope when it contains supported model output blocks.
+    model_blocks = {"text", "tool_use", "thinking", "redacted_thinking"}
+    sources = (LLM_SOURCE,) if all(block.type in model_blocks for block in response.content) else ()
+    events.llm_response(response=res, stop_reason=stop_reason, usage=usage, sources=sources)
 
     return res
 
