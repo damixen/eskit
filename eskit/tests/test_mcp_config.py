@@ -171,7 +171,7 @@ def test_fabricated_mcp_tool_call_is_rejected_before_native_dispatch(monkeypatch
     call = ToolCall(id="test", name="mcp__first__echo", arguments={"message": "example"})
     result = json.loads(execute_command(call, [], events, Mock(), {}))
     assert not result["success"]
-    assert "MCP tool execution is unavailable to the provider" in result["message"]
+    assert "Tool was not offered for this turn" in result["message"]
     dispatch.assert_not_called()
     events.tool_call.assert_called_once_with(call.name, {})
 

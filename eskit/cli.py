@@ -1129,19 +1129,30 @@ def execute_command(
     """Dispatch a provider response only through the tools offered for that turn."""
     if tool_call is None:
         return None
-    if _has_ai_configuration_override(tool_call.arguments):
+    if tool_call.name == "mcp":
+        return _reject_ai_tool(tool_call, events, "The standalone MCP command is unavailable to the provider.")
+    if canonical_executor is None and _has_ai_configuration_override(tool_call.arguments):
         return _reject_ai_tool(tool_call, events, "Configuration is controlled by the AI session.")
-    # Keep the standalone CLI blocked. The MCP alias refusal is temporary until
-    # C.6f reviews provider integration, result admission, and MCP-005 schema fidelity.
-    if tool_call.name == "mcp" or tool_call.name.startswith("mcp_"):
-        return _reject_ai_tool(tool_call, events, "MCP tool execution is unavailable to the provider.")
     if not any(tool.name == tool_call.name for tool in tools):
         return _reject_ai_tool(tool_call, events, "Tool was not offered for this turn.")
     if canonical_executor is not None:
         snapshot = context_builder.get_context()
         if not any(tool.name == tool_call.name for tool in snapshot.provider_tools):
             return _reject_ai_tool(tool_call, events, "Tool is unavailable to the provider.")
-        return canonical_executor(tool_call, events, context_builder, options)
+        response = canonical_executor(tool_call, events, context_builder, options)
+        binding = snapshot.bindings.get(tool_call.name)
+        if binding is not None:
+            outcome = json.loads(response)
+            value = outcome["value"]
+            source = value.get("source")
+            if source == {"type": "mcp", "server_id": binding.server_id, "tool_name": binding.remote_tool_name}:
+                events.tool_result(
+                    tool_call.name,
+                    {"code": outcome["code"], "message": outcome["message"],
+                     "execution_status": value["execution_status"], "admission_status": value["admission_status"]},
+                    sources=(SourceRef(SourceKind.MCP_SERVER, binding.server_id),),
+                )
+        return response
     return _execute_local_ai_tool(
         tool_call, tools, events, context_builder, options, disclosure=disclosure, session_config=session_config,
     )

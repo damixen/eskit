@@ -206,10 +206,9 @@ def _build_input_schema(
     for argument in command.get("arguments", []):
         name = argument["name"]
 
-        properties[name] = {
-            "type": _json_schema_type(argument.get("type")),
-            "description": argument.get("description", ""),
-        }
+        properties[name] = {"type": _json_schema_type(argument.get("type"))}
+        if argument.get("description"):
+            properties[name]["description"] = argument["description"]
 
         if argument.get("choices"):
             properties[name]["enum"] = argument["choices"]

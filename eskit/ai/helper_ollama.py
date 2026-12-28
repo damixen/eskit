@@ -1,5 +1,6 @@
 import ollama
 import json
+from copy import deepcopy
 from eskit.ai.response import LLMResponse
 from eskit.ai.tool import ToolDefinition, ToolCall
 from eskit.ai.usage import get_usage_ollama
@@ -131,23 +132,6 @@ When a tool result contains "projected": true:
 """
 
 
-def clean_schema(schema):
-    if isinstance(schema, dict):
-        cleaned = {}
-
-        for key, value in schema.items():
-            if key == "description" and value is None:
-                continue
-
-            cleaned[key] = clean_schema(value)
-
-        return cleaned
-
-    if isinstance(schema, list):
-        return [clean_schema(item) for item in schema]
-
-    return schema
-
 
 def to_ollama_tools(tools: list[ToolDefinition]):
 
@@ -167,7 +151,7 @@ def to_ollama_tool(tool):
         "function": {
             "name": tool.name,
             "description": tool.description,
-            "parameters": clean_schema(tool.input_schema),
+            "parameters": deepcopy(tool.input_schema),
         },
     }
 
@@ -180,7 +164,7 @@ def to_ollama_tool2(tool):
     return {
         "function": {
             "name": tool.name,
-            "arguments": clean_schema(tool.arguments),
+            "arguments": deepcopy(tool.arguments),
         },
     }
 

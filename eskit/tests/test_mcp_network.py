@@ -200,17 +200,17 @@ def test_ai_session_routes_internal_calls_over_dynamic_connection(tmp_path, monk
         assert json.loads(activation)["loaded_contexts"] == ["telemetry"]
         snapshot = context_builder.get_context()
         alias, = snapshot.bindings
-        assert alias not in {tool.name for tool in snapshot.provider_tools}
+        assert alias in {tool.name for tool in snapshot.provider_tools}
         for index in range(2):
             call = ToolCall(str(index), alias, {"value": "synthetic-argument"})
-            response = json.loads(executor.keywords["canonical_executor"](call, events, context_builder, options))
+            response = json.loads(executor(call, snapshot.provider_tools, events, context_builder, options))
             outcome = response["value"]
             assert response["success"] and outcome["execution_status"] == "success"
             assert outcome["permitted_requests"] == 1 and outcome["source"]["server_id"] == ID
             assert outcome["admission_status"] == ("withheld" if restrictive else "admitted")
             assert ("result" in outcome) is not restrictive
             assert not wire.clients[0].is_closed
-        forged = executor(call, snapshot.provider_tools, events, context_builder, options)
+        forged = executor(call, tools, events, context_builder, options)
         assert json.loads(forged)["code"] == "INVALID_ARGUMENT"
 
     monkeypatch.setattr(helper, "run_agent", synthetic_agent)

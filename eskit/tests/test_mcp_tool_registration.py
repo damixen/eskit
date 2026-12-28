@@ -47,7 +47,7 @@ def catalog(*tools):
     return MCPDiscoveryResult(tools, (), TOKEN)
 
 
-def test_supplied_catalog_registers_alongside_native_and_stays_out_of_agent(monkeypatch):
+def test_supplied_catalog_registers_and_is_offered_alongside_native(monkeypatch):
     original = Tool(
         name="echo", description="Echo a value.", input_schema=deepcopy(SCHEMA),
         output_schema={"type": "object"}, annotations={"readOnlyHint": True},
@@ -91,7 +91,7 @@ def test_supplied_catalog_registers_alongside_native_and_stays_out_of_agent(monk
     executor = Mock()
     assert helper.run_agent("Fixture", builder, "unused", executor, EventEmitter(), {}) == "done"
     names = {tool.name for tool in ask.call_args.kwargs["tools"]}
-    assert "index_show" in names and ALIAS not in names
+    assert "index_show" in names and ALIAS in names
     executor.assert_not_called()
 
 
@@ -115,7 +115,7 @@ def test_catalog_assembly_is_atomic_on_rejection(invalid, reason):
     (to_anthropic_tools, ("input_schema",)),
     (to_ollama_tools, ("function", "parameters")),
 ])
-def test_existing_provider_cleaner_changes_null_description_inside_const(serialize, schema_key):
+def test_provider_adapter_preserves_null_description_inside_const(serialize, schema_key):
     literal = {"description": None, "value": 1}
     original = Tool(name="echo", input_schema={
         "type": "object", "properties": {"item": {"const": deepcopy(literal)}},
@@ -124,9 +124,9 @@ def test_existing_provider_cleaner_changes_null_description_inside_const(seriali
     provider_schema = serialize([canonical])[0]
     for key in schema_key:
         provider_schema = provider_schema[key]
-    assert provider_schema["properties"]["item"]["const"] == {"value": 1}
+    assert provider_schema["properties"]["item"]["const"] == literal
     assert Draft202012Validator(canonical.input_schema).is_valid({"item": literal})
-    assert not Draft202012Validator(provider_schema).is_valid({"item": literal})
+    assert Draft202012Validator(provider_schema).is_valid({"item": literal})
     assert canonical.input_schema == original.input_schema
 
 
@@ -200,3 +200,20 @@ def test_registered_alias_preserves_exact_64_character_boundary():
     assert to_ollama_tools([definition])[0]["function"]["name"] == alias
     with pytest.raises(ContextPreparationError, match="unsupported generated name"):
         registered_mcp_tool_name("foo", name + "a")
+
+
+def test_ollama_sdk_serialization_has_known_schema_limits():
+    from ollama._types import ChatRequest, Tool as OllamaTool
+
+    literal = {"description": None, "values": [None, {"description": None}]}
+    schema = {"type": "object", "additionalProperties": False, "properties": {
+        "item": {"const": literal, "enum": [literal]},
+    }}
+    canonical = convert_mcp_tool(Tool(name="echo", input_schema=schema), ALIAS)
+    adapter_tool, = to_ollama_tools([canonical])
+    serialized = ChatRequest(model="fixture", tools=[OllamaTool.model_validate(adapter_tool)]).model_dump(exclude_none=True)
+    wire_schema = serialized["tools"][0]["function"]["parameters"]
+    assert adapter_tool["function"]["parameters"] == schema
+    assert wire_schema["properties"]["item"]["enum"] == [literal]
+    assert "const" not in wire_schema["properties"]["item"]
+    assert "additionalProperties" not in wire_schema

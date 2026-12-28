@@ -17,11 +17,12 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 | SEC-002 | Data policy and security | Actionable human-readable failure output | Enhancement | Proposed |
 | SEC-003 | Data policy and security | Disclosure coverage across destinations | Architecture | Needs Investigation |
 | SEC-004 | Data policy and security | Credentials embedded in URL paths | Limitation | Deferred |
+| SEC-005 | Data policy and security | Interactive prompt suppression under sensitive policy | Limitation | Needs Investigation |
 | MCP-001 | MCP integration | Discovery caching | Investigation | Needs Investigation |
 | MCP-002 | MCP integration | Extended server health diagnostics | Enhancement | Needs Investigation |
 | MCP-003 | MCP integration | Bounded invocation retries | Design | Needs Investigation |
 | MCP-004 | MCP integration | Application-level cancellation | Design | Deferred |
-| MCP-005 | MCP integration | Provider schema fidelity for discovered tools | Limitation | Deferred |
+| MCP-005 | MCP integration | Provider schema fidelity for discovered tools | Limitation | Resolved |
 | SDK-001 | MCP SDK maintenance | Local SDK synchronization and compatibility | Investigation | Needs Investigation |
 | AI-001 | AI agent harness | Optional planning and agent state | Investigation | Needs Investigation |
 | AI-002 | AI agent harness | Trace-based agent and model evaluation | Investigation | Needs Investigation |
@@ -44,8 +45,9 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 
 - **SEC-001 — Operational diagnostic redaction.** The sensitive profile masks the entire missing-credential diagnostic because its diagnostics surface masks message fields wholesale. It does not detect a credential value or match the variable name specifically. Explore structured local diagnostics with explicit safe fields and preserve protection for untrusted error text. Related to SEC-002. Related: [Sensitive profile][sensitive], 0071, and the missing-credential investigation.
 - **SEC-002 — Actionable human-readable failure output.** JSON retains `reason: "missing_credential"` when the diagnostic is redacted, while human output can show only `[REDACTED]`. Explore displaying a safe reason or actionable hint through the normal renderer even when prose is withheld. Review together with SEC-001 while keeping rendering separate from disclosure. Related: [CLI diagnostics][cli], 0036.
-- **SEC-003 — Disclosure coverage across destinations.** ESKit has destination-aware policy selection and the sensitive profile already covers CLI results, AI console transcript, traces and external listeners. Review remaining or uneven coverage in logging, persisted artifacts, and admission to LLM context, including how trusted provenance reaches each boundary. Provider admission and broad memory protection were deferred. Related: [Policy registry][policy], 0070, 0071, 0073.
+- **SEC-003 — Disclosure coverage across destinations.** ESKit has destination-aware policy selection and the sensitive profile already covers CLI results, AI console transcript, traces and external listeners. Review remaining or uneven coverage in logging, persisted artifacts, and admission to LLM context, including how trusted provenance reaches each boundary. The current provider admission boundary is passthrough-only. Prompt observations can repeat admitted tool results in mixed-source history. Investigate finer-grained provenance and disclosure for mixed histories and broad memory protection. Related: [Policy registry][policy], 0070, 0071, 0073.
 - **SEC-004 — Credentials embedded in URL paths.** URL handling protects selected components, but paths may carry tokens with no reliable generic marker. Review supported URI surfaces and policy-driven treatment without claiming comprehensive secret detection. Related to SEC-003. Related: [Sensitive profile][sensitive], 0073, 0099.
+- **SEC-005 — Interactive prompt suppression under sensitive policy.** Operator validation found that the sensitive policy can suppress an interactive question while ESKit still waits for operator input. Investigate how to present a safe, actionable prompt or handle a withheld prompt without bypassing disclosure. Related to SEC-001, SEC-002, and SEC-003. Related: 0117.
 
 ## MCP integration
 
@@ -53,7 +55,7 @@ This is a record of deferred work, non-blocking limitations, and ideas for revie
 - **MCP-002 — Extended server health diagnostics.** MCP status, connection, retry and cleanup already provide baseline signals. Identify operator questions those signals cannot answer before adding health probes, health history, or more granular failure classification. Investigate connection loss reporting and recovery separately from context registration. Related: 0055, 0058, 0099, 0106.
 - **MCP-003 — Bounded invocation retries.** Connection retries already exist. The invocation guard permits one tool request per authorization and uncertain execution can have remote effects. Investigate repeat authorization, bounded attempts, operator consent, idempotency evidence and behavior after ambiguous outcomes. Connection reuse or request resumption is a separate concern. Related: [MCP client][client], [Invocation guard][guard], 0036, 0094.
 - **MCP-004 — Application-level cancellation.** Current interruption and transport cleanup handle the synchronous invocation boundary. A user-visible job cancellation lifecycle was deferred. Revisit with job ownership and the limits of remote cancellation and effect guarantees. Related: 0061,0061, 0094.
-- **MCP-005 — Provider schema fidelity for discovered tools.** The Anthropic and Ollama adapters currently remove literal `description: null` entries inside schema values such as `const`, which can change which inputs validate. Before exposing affected definitions to a live model, preserve those literals in serialization or reject schemas that cannot be represented faithfully. Retain the original discovered schema for execution validation. Related: 0101, 0102, SEC-003.
+- **MCP-005 — Provider schema fidelity for discovered tools.** ESKit preserves literal schema values in both adapters, including `description: null` inside `const` and `enum`. The Ollama SDK can still drop schema keywords at its wire boundary. That provider limitation is documented separately from the resolved ESKit behavior. Execution continues to validate the original discovered schema. Related: 0101, 0102, 0117, SEC-003.
 
 ## MCP SDK maintenance
 

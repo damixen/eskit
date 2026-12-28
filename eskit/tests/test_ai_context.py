@@ -118,7 +118,9 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, state)
     assert ("telemetry" in ids) is with_mcp
     assert "cat" in ids
     trace_tools = events.llm_prompt.call_args.kwargs["tool_def"]
-    assert [tool.name for tool in trace_tools] == ["ask_user", "wait_tool", "add_context"]
+    assert [tool.name for tool in trace_tools] == (["mcp__first__echo"] if state == "active" else []) + [
+        "ask_user", "wait_tool", "add_context",
+    ]
 
     assert "ESKit command description:" in prompt
     assert '"arguments": []' in prompt
@@ -132,7 +134,7 @@ def test_provider_sends_and_traces_composed_prompt(provider, monkeypatch, state)
         assert '"context_level"' not in prompt.split(heading, 1)[1]
         assert '"first"' not in prompt
         assert "example.invalid" not in prompt
-        assert "mcp__first__echo" not in str(request["tools"])
+        assert ("mcp__first__echo" in str(request["tools"])) is (state == "active")
     else:
         assert "Additional available contexts:" not in prompt
 

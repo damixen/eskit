@@ -179,7 +179,7 @@ def test_failed_mcp_preparation_leaves_snapshot_intact_and_can_retry(invalid, re
     compiled.bindings.clear()
     assert compiled.bindings
     assert compiled.tools[0].input_schema == schema
-    assert [tool.name for tool in compiled.provider_tools] == ["ask_user", "wait_tool", "add_context"]
+    assert [tool.name for tool in compiled.provider_tools] == ["mcp__server__echo", "ask_user", "wait_tool", "add_context"]
     assert loader.build().original_tools["server"][0] == valid
     assert builder.add_context("telemetry").status is ActivationStatus.ALREADY_ACTIVE
     builder.build()

@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 import os
 from dotenv import load_dotenv
 from anthropic import Anthropic
@@ -280,28 +281,11 @@ def to_anthropic_tools(tools: list[ToolDefinition]):
         {
             "name": tool.name,
             "description": tool.description,
-            "input_schema": clean_schema(tool.input_schema),
+            "input_schema": deepcopy(tool.input_schema),
         }
         for tool in tools
     ]
 
-
-def clean_schema(schema):
-    if isinstance(schema, dict):
-        cleaned = {}
-
-        for key, value in schema.items():
-            if key == "description" and value is None:
-                continue
-
-            cleaned[key] = clean_schema(value)
-
-        return cleaned
-
-    if isinstance(schema, list):
-        return [clean_schema(item) for item in schema]
-
-    return schema
 
 
 def remove_defaults(value):

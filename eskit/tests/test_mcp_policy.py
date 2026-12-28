@@ -109,4 +109,4 @@ def test_confirmation_exceptions_do_not_expand_discovery_eligibility(settings):
     assert builder.add_context("telemetry").status is ActivationStatus.LOADED
     snapshot = builder.get_context()
     assert set(snapshot.bindings) == {"mcp__test__eligible"}
-    assert {tool.name for tool in snapshot.provider_tools} == {"ask_user", "wait_tool", "add_context"}
+    assert {tool.name for tool in snapshot.provider_tools} == {"mcp__test__eligible", "ask_user", "wait_tool", "add_context"}

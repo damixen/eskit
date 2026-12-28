@@ -234,7 +234,7 @@ def test_cli_only_commands_are_excluded_from_ir_exports_and_dispatch(monkeypatch
     dispatch = Mock(return_value=["mcp", "list"])
     monkeypatch.setattr(eskit.ai.tool, "to_argparse", dispatch)
     events = Mock()
-    for tool_name in ("mcp_list", "synthetic_alias"):
+    for tool_name in ("mcp", "synthetic_alias"):
         response = execute_command(
             ToolCall(id="id", name=tool_name, arguments={}), [ToolDefinition(tool_name, "", {})],
             events, None, {}, session_config={},

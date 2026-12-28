@@ -524,7 +524,7 @@ def test_cli_mcp_startup_lifecycle_and_export_boundary(sdk, tmp_path, monkeypatc
     else:
         agent.assert_called_once()
         assert types.index("ai.context_activation_completed") < types.index("ai.run_started")
-        assert "mcp__a__echo" not in trace
+        assert "mcp__a__echo" in trace
         assert ("mcp.session_ended" in types) == (mode == "interrupt")
 
 
@@ -753,7 +753,7 @@ def test_dynamic_context_uses_session_manager_and_keeps_provider_filter(sdk, tmp
 
     def ask(**kwargs):
         rounds.append((list(kwargs["options"]["active_contexts"]), list(sdk.events)))
-        assert not any(tool.name.startswith("mcp__") for tool in kwargs["tools"])
+        assert any(tool.name.startswith("mcp__") for tool in kwargs["tools"]) is bool(rounds[:-1])
         if calls:
             return LLMResponse("", [calls.pop(0)])
         return LLMResponse("done")

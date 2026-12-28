@@ -366,7 +366,7 @@ def test_canonical_route_keeps_results_internal_and_discloses_confirmation(monke
 
     callback = Mock(side_effect=AssertionError("provider response reached internal MCP execution"))
     forged = ToolCall(call.id, TOOL, {})
-    reply = execute_command(forged, list(snapshot.tools), events, builder, {}, canonical_executor=callback)
+    reply = execute_command(forged, [], events, builder, {}, canonical_executor=callback)
     assert json.loads(reply)["code"] == "INVALID_ARGUMENT"
     callback.assert_not_called()
     assert "raw-private-response" not in reply
@@ -432,7 +432,9 @@ def test_forged_provider_call_history_contains_only_local_rejection(monkeypatch,
 
     snapshot, servers, manager = registered()
     builder = Mock()
-    builder.get_context.return_value = snapshot
+    builder.get_context.return_value = replace(
+        snapshot, _tools=tuple(tool for tool in snapshot.tools if tool.name != TOOL),
+    )
     call = ToolCall("forged", TOOL, {"data": {"count": 2}})
     first = LLMResponse("", [call], content=[{
         "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
@@ -453,7 +455,7 @@ def test_forged_provider_call_history_contains_only_local_rejection(monkeypatch,
                             events, {}) == "done"
     manager.get.assert_not_called()
     history = json.dumps(turns[-1])
-    assert "MCP tool execution is unavailable to the provider." in history
+    assert "Tool was not offered for this turn." in history
     assert "raw-private-response" not in history
     events.tool_invocation_started.assert_not_called()
 
@@ -642,3 +644,96 @@ def test_mcp_ai_reports_known_non_dispatch_at_client_boundary(reason):
     )))
     assert result["value"]["execution_reason"] == reason
     assert result["value"]["remote_effects"] == "not_sent"
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "qwen3:4b"])
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("restrictive", [False, True])
+def test_provider_loop_executes_only_offered_mcp_calls(monkeypatch, model, preload, restrictive):
+    from copy import deepcopy
+    from functools import partial
+    from anthropic.types import Message, ToolUseBlock
+    from ollama import ChatResponse
+    from eskit.ai import helper, helper_anthropic, helper_ollama
+    from eskit.cli import execute_canonical_tool, execute_command
+
+    snapshot, servers, manager = registered(
+        schema={"type": "object", "required": ["config"], "properties": {"config": {
+            "const": {"description": None},
+        }}},
+        pre_confirmed=["echo"], **({"data_policy": "sensitive"} if restrictive else {}),
+    )
+    empty = ContextToolBuilder(NativeContextLoader({"commands": {}})).get_context()
+    builder = Mock()
+    builder.get_context.return_value = snapshot if preload else empty
+
+    def activate(context, *, model_requested):
+        assert context == "telemetry" and model_requested
+        from eskit.ai.context import ContextActivation
+        builder.get_context.return_value = snapshot
+        return ContextActivation(ActivationStatus.LOADED)
+
+    builder.add_context.side_effect = activate
+    events = Mock()
+    requests = []
+    argument = {"config": {"description": None}}
+
+    def next_turn(request):
+        requests.append(deepcopy(request))
+        number = len(requests)
+        if not preload and number == 1:
+            assert TOOL not in str(request["tools"])
+            return [("activation", "add_context", {"contexts": ["telemetry"]}), ("early", TOOL, argument)]
+        assert TOOL in str(request["tools"])
+        if number == (1 if preload else 2):
+            return [("first", TOOL, argument), ("bad", TOOL, {"config": {}}), ("last", TOOL, argument)]
+        return []
+
+    def anthropic_reply(**request):
+        calls = next_turn(request)
+        return Message(
+            id="fixture", model=model, role="assistant", type="message",
+            content=[ToolUseBlock(id=call_id, name=name, input=args, type="tool_use")
+                     for call_id, name, args in calls] or [{"type": "text", "text": "done"}],
+            usage={"input_tokens": 1, "output_tokens": 1},
+        )
+
+    def ollama_reply(**request):
+        calls = next_turn(request)
+        return ChatResponse(message={"role": "assistant", "content": "" if calls else "done", "tool_calls": [
+            {"function": {"name": name, "arguments": args}} for _, name, args in calls
+        ]}, prompt_eval_count=1, eval_count=1)
+
+    if model.startswith("claude"):
+        monkeypatch.setattr(helper_anthropic, "load_dotenv", Mock())
+        monkeypatch.setattr(helper_anthropic, "Anthropic", lambda **_: SimpleNamespace(
+            messages=SimpleNamespace(create=anthropic_reply),
+        ))
+    else:
+        monkeypatch.setattr(helper_ollama.ollama, "chat", ollama_reply)
+
+    canonical = partial(execute_canonical_tool, mcp_servers=servers, mcp_manager=manager)
+    assert helper.run_agent(
+        "fixture", builder, model, partial(execute_command, canonical_executor=canonical), events,
+        {"count_input_token": False, "tool_call_output_mode": "raw"},
+    ) == "done"
+    client = manager.get.return_value
+    assert client.invoke_authorized.call_count == 2
+    assert all(call.args == (("echo", argument),) for call in client.invoke_authorized.call_args_list)
+    history = requests[-1]["messages"]
+    if model.startswith("claude"):
+        results = history[-1]["content"]
+        assert [result["tool_use_id"] for result in results] == ["first", "bad", "last"]
+    else:
+        results = history[-3:]
+        assert [result["tool_name"] for result in results] == [TOOL] * 3
+        assert history[-4]["tool_calls"][0]["function"]["arguments"] == argument
+    decoded = [json.loads(result["content"])["value"] for result in results]
+    assert [value["execution_status"] for value in decoded] == ["success", "invalid_arguments", "success"]
+    assert decoded[0]["admission_status"] == ("withheld" if restrictive else "admitted")
+    assert ("raw-private-response" in str(history)) is not restrictive
+    assert ("raw-private-response" in str(events.llm_prompt.call_args.kwargs["messages"])) is not restrictive
+    assert "raw-private-response" not in repr(events.tool_result.call_args_list)
+    assert manager.connect.call_count == 0
+    if not preload:
+        assert "Tool was not offered for this turn." in str(requests[1]["messages"])

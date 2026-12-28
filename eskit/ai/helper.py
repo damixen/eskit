@@ -72,6 +72,7 @@ def run_agent(
     while True:
         context = context_builder.get_context()
         tools = list(context.provider_tools)
+        offered_tools = tuple(tools)
         options["active_contexts"] = sorted(context.active_contexts)
         response = ask(
             messages=messages,
@@ -94,7 +95,7 @@ def run_agent(
         tool_results = []
 
         for tool_call in response.tool_calls:
-            result = executor(tool_call, tools, events, context_builder, options)
+            result = executor(tool_call, offered_tools, events, context_builder, options)
             tool_results.append((tool_call, result))
 
         MESSAGE_HANDLERS[model](
